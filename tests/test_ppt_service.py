@@ -73,6 +73,37 @@ class TestPPTService:
         )
         assert "Sprint Report" in prs.core_properties.title
 
+    def test_one_executive_slide_per_sprint(self, tmp_path: Path) -> None:
+        tasks = [
+            Task("Ada", "T1", "Sprint A", SprintStatus.DONE, None, None, None, 1, 1, None, {}),
+            Task("Grace", "T2", "Sprint B", SprintStatus.DONE, None, None, None, 1, 1, None, {}),
+        ]
+        config = AppConfig.model_validate({
+            "input": {"excel_path": str(tmp_path / "in.xlsx")},
+            "output": {"pptx_path": str(tmp_path / "sprints.pptx")},
+        })
+        output = tmp_path / "sprints.pptx"
+        service = PPTService(config)
+        executive = ExecutiveSummary.from_tasks(tasks, "All Sprints")
+        service.build(
+            tasks=tasks,
+            executive=executive,
+            insights={},
+            quality=DataQualityReport(),
+            output_path=output,
+            run_id="sprints",
+            template_path=None,
+            sprint_summaries=ExecutiveSummary.from_sprints(tasks),
+        )
+        deck = Presentation(str(output))
+        titles = [
+            shape.text for slide in deck.slides for shape in slide.shapes
+            if shape.has_text_frame and "Executive Summary" in shape.text
+        ]
+        assert len(deck.slides) == 4  # two exec slides + two developer slides
+        assert any("Sprint A" in title for title in titles)
+        assert any("Sprint B" in title for title in titles)
+
     def test_atomic_write_leaves_no_temp_files(self, tmp_path: Path) -> None:
         tasks = [
             Task("Ada", "T", "S", SprintStatus.DONE, None, None, None, 1, 1, None, {})

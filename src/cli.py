@@ -226,6 +226,9 @@ def run_export(args: argparse.Namespace) -> int:
                 output_path=config.output.pptx_path,
                 run_id=uuid.uuid4().hex[:10],
                 template_path=config.output.pptx_template_path,
+                sprint_summaries=ExecutiveSummary.from_sprints(
+                    tasks, quality=ingestion.quality, generated_at=executive.generated_at
+                ),
             )
             logger.info(
                 "Headless export complete",

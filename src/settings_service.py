@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import urllib.error
 import urllib.request
 from enum import Enum
@@ -203,11 +204,25 @@ class Settings(BaseModel):
         return cls()
 
     def save(self, path: Path | None = None) -> Path:
+        """Atomically persist settings with owner-only permissions (secrets)."""
         target = path or self.default_location()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(self.model_dump_json_compatible(), indent=2), encoding="utf-8"
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{target.stem}_", suffix=".json", dir=str(target.parent)
         )
+        os.close(descriptor)
+        temp = Path(temp_name)
+        try:
+            temp.write_text(
+                json.dumps(self.model_dump_json_compatible(), indent=2), encoding="utf-8"
+            )
+            try:
+                temp.chmod(0o600)  # harmless on Windows, critical on POSIX
+            except OSError:  # pragma: no cover - platform dependent
+                pass
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
         logger.info("Saved settings", extra={"path": str(target)})
         return target
 
@@ -234,6 +249,32 @@ class Settings(BaseModel):
                 directory = Path.cwd() / directory
             config.output.pptx_path = directory / "task-report.pptx"
         return config
+
+    def test_connection(self) -> tuple[bool, str]:
+        """Verify the configured provider with a minimal completion request."""
+        from src.llm_service import LLMService
+        from src.models import LLMConfig
+
+        provider = self.provider().value.replace("azure_openai", "azure")
+        config = LLMConfig(
+            enabled=True,
+            provider=provider,  # type: ignore[arg-type]
+            model=self.resolved_model(),
+            base_url=self.resolved_base_url() or None,
+            api_key=self.resolved_api_key() or None,
+            api_version=self.api_version or None,
+            temperature=self.temperature,
+            max_tokens=8,
+            timeout=self.request_timeout_seconds,
+            retries=0,
+            cache_enabled=False,
+            response_format="none",
+        )
+        try:
+            LLMService(config).ping()
+        except Exception as exc:
+            return False, str(exc)
+        return True, f"Connected via {self.provider().label} using {self.resolved_model()}"
 
     def detect_models(self, timeout: float | None = None) -> list[str]:
         """List models offered by the configured provider (``Detect models``)."""

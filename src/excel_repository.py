@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
+import xlrd
 from dateutil import parser as dateutil_parser
 from openpyxl import load_workbook
 
+from src.metrics import metrics
 from src.models import (
     AppConfig,
     DataQualityIssue,
@@ -30,6 +32,7 @@ from src.models import (
     SprintStatus,
     Task,
 )
+from src.progress import NoopProgress, ProgressListener
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,7 @@ _PAIR_RE = re.compile(
     re.IGNORECASE,
 )
 _DATE_TOKEN_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$|^\d{1,2}[-/]\d{1,2}[-/]\d{4}$")
+_AMBIGUOUS_DATE_RE = re.compile(r"^\s*(\d{1,2})[-/](\d{1,2})[-/]\d{4}\s*$")
 _DATE_HEADER_RE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")
 
 
@@ -83,11 +87,22 @@ def is_blank(value: Any) -> bool:
     return isinstance(value, str) and not value.strip()
 
 
+def is_ambiguous_date(value: Any) -> bool:
+    """True for strings like 03-04-2026 where day/month order is unclear."""
+    if not isinstance(value, str):
+        return False
+    match = _AMBIGUOUS_DATE_RE.match(value)
+    if not match:
+        return False
+    first, second = int(match.group(1)), int(match.group(2))
+    return first <= 12 and second <= 12 and first != second
+
+
 def excel_serial_to_date(serial: float) -> date:
     return EXCEL_EPOCH + timedelta(days=float(serial))
 
 
-def coerce_date(value: Any) -> date | None:
+def coerce_date(value: Any, day_first: bool = True) -> date | None:
     """Coerce datetime, date, Excel serial, or string into ``date``.
 
     Returns ``None`` for blank/unparseable values rather than raising, so a
@@ -108,8 +123,15 @@ def coerce_date(value: Any) -> date | None:
             except (ValueError, OverflowError):
                 return None
         return None
+    text = str(value).strip()
+    if re.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}", text):
+        # Year-first ISO strings must not be reordered by dayfirst=True.
+        try:
+            return date.fromisoformat(text.replace("/", "-")[:10])
+        except ValueError:
+            pass
     try:
-        return cast(date, dateutil_parser.parse(str(value), fuzzy=True).date())
+        return cast(date, dateutil_parser.parse(text, fuzzy=True, dayfirst=day_first).date())
     except (ValueError, TypeError, OverflowError):
         logger.debug("Could not parse date value", extra={"value": repr(value)})
         return None
@@ -127,7 +149,7 @@ def _coerce_hours(value: Any) -> float | None:
 
 
 def parse_time_spent(
-    value: Any, on_issue: IssueCallback | None = None
+    value: Any, on_issue: IssueCallback | None = None, day_first: bool = True
 ) -> dict[date, float]:
     """Parse a ``Time Spent`` cell into ``{date: hours}``.
 
@@ -156,7 +178,7 @@ def parse_time_spent(
                 value = stripped
 
     def add(entry_date: Any, hours_value: Any) -> None:
-        day = coerce_date(entry_date)
+        day = coerce_date(entry_date, day_first)
         hours = _coerce_hours(hours_value)
         if day is None or hours is None:
             report("INVALID_TIME_ENTRY", f"Skipping invalid time entry: {entry_date!r}")
@@ -194,13 +216,15 @@ def parse_time_spent(
     return dict(sorted(result.items()))
 
 
-def parse_daily_columns(row: Mapping[str, Any]) -> dict[date, float]:
+def parse_daily_columns(
+    row: Mapping[str, Any], day_first: bool = True
+) -> dict[date, float]:
     """Treat date-named columns (e.g. ``2026-06-01``) as daily hour logs."""
     result: dict[date, float] = {}
     for header, value in row.items():
         candidate = re.sub(r"_", "-", normalize_header(header))
         if _DATE_HEADER_RE.fullmatch(candidate):
-            day = coerce_date(candidate)
+            day = coerce_date(candidate, day_first)
             hours = _coerce_hours(value)
             if day is not None and hours is not None and hours > 0:
                 result[day] = round(result.get(day, 0.0) + hours, 4)
@@ -216,10 +240,15 @@ class ExcelRepository:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
 
-    def load(self, as_of: date | None = None) -> IngestionResult:
+    def load(
+        self, as_of: date | None = None, listener: ProgressListener | None = None
+    ) -> IngestionResult:
+        progress = listener or NoopProgress()
         path: Path = self.config.input.excel_path
         logger.info("Loading sprint data", extra={"excel_path": str(path)})
+        progress.on_progress(0.05, "Reading workbook...")
         raw_rows = self._read_rows(path)
+        progress.on_progress(0.15, f"Read {len(raw_rows)} row(s)")
         quality = DataQualityReport(source_rows=len(raw_rows))
 
         if not raw_rows:
@@ -231,7 +260,12 @@ class ExcelRepository:
 
         frame = self._normalize_frame(raw_rows, mapping, quality)
         tasks: list[Task] = []
-        for record in frame.to_dict("records"):
+        total_records = len(frame)
+        for index, record in enumerate(frame.to_dict("records"), start=1):
+            if index % 25 == 0 or index == total_records:
+                progress.on_progress(
+                    0.15 + 0.55 * index / max(1, total_records), "Parsing rows..."
+                )
             if record["_duplicate"]:
                 self._issue(quality, "DUPLICATE_TASK", "error", record, "Duplicate developer/task/sprint row")
                 quality.skipped_rows += 1
@@ -246,6 +280,10 @@ class ExcelRepository:
                 tasks.append(task)
 
         tasks = self._apply_filters(tasks, as_of)
+        metrics.record("rows_loaded", len(tasks))
+        metrics.record("rows_skipped", quality.skipped_rows)
+        metrics.record("quality_issues", len(quality.issues))
+        progress.on_progress(0.7, "Import complete")
         logger.info(
             "Ingestion complete",
             extra={
@@ -258,6 +296,8 @@ class ExcelRepository:
 
     # -- private ------------------------------------------------------------ #
     def _read_rows(self, path: Path) -> list[dict[str, Any]]:
+        if path.suffix.lower() == ".xls":
+            return self._read_xls_rows(path)
         workbook = load_workbook(
             filename=str(path), data_only=True, read_only=True, keep_links=False
         )
@@ -289,6 +329,42 @@ class ExcelRepository:
             return records
         finally:
             workbook.close()
+
+    def _read_xls_rows(self, path: Path) -> list[dict[str, Any]]:
+        """Read legacy BIFF ``.xls`` workbooks (Java ``WorkbookFactory`` parity)."""
+        book = xlrd.open_workbook(str(path))
+        if book.nsheets == 0:
+            return []
+        sheet = (
+            book.sheet_by_name(str(self.config.input.sheet_name))
+            if isinstance(self.config.input.sheet_name, str)
+            else book.sheet_by_index(min(int(self.config.input.sheet_name), book.nsheets - 1))
+        )
+
+        def value(cell: Any) -> Any:
+            if cell.ctype == xlrd.XL_CELL_EMPTY:
+                return None
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                return xlrd.xldate_as_datetime(cell.value, book.datemode)
+            return cell.value
+
+        header: list[str] = []
+        records: list[dict[str, Any]] = []
+        for row_index in range(sheet.nrows):
+            cells = [value(sheet.cell(row_index, col)) for col in range(sheet.ncols)]
+            if row_index == self.config.input.header_row:
+                header = [normalize_header(cell) for cell in cells]
+                continue
+            if row_index < self.config.input.header_row:
+                continue
+            if all(is_blank(cell) for cell in cells):
+                continue
+            record: dict[str, Any] = {"row_number": row_index + 1}
+            for name, cell_value in zip(header, cells):
+                if name:
+                    record.setdefault(name, cell_value)
+            records.append(record)
+        return records
 
     @staticmethod
     def _map_columns(headers: Iterable[str]) -> dict[str, str]:
@@ -366,11 +442,23 @@ class ExcelRepository:
                 )
 
         # Dates: mixed Excel/string/datetime types unified through coerce_date.
+        day_first = self.config.input.day_first
         for field in _DATE_FIELDS:
             column = mapping.get(field)
-            frame[f"{field}_parsed"] = (
-                frame[column].map(coerce_date) if column else None
+            if column is None:
+                frame[f"{field}_parsed"] = None
+                continue
+            frame[f"{field}_parsed"] = frame[column].map(
+                lambda value: coerce_date(value, day_first)
             )
+            for row_number, raw in zip(frame["row_number"], frame[column]):
+                if is_ambiguous_date(raw):
+                    self._issue(
+                        quality, "AMBIGUOUS_DATE", "warning",
+                        {"row_number": row_number, "developer": "", "task": ""},
+                        f"Ambiguous date {raw!r} interpreted as "
+                        f"{'day-first' if day_first else 'month-first'}",
+                    )
 
         # Optional numeric fields accept units such as "8h".
         for field in _NUMERIC_FIELDS:
@@ -411,8 +499,9 @@ class ExcelRepository:
         def report(code: str, message: str) -> None:
             self._issue(quality, code, "warning", record, message)
 
-        time_spent = parse_time_spent(record.get("time_spent"), report)
-        for day, hours in parse_daily_columns(record).items():
+        day_first = self.config.input.day_first
+        time_spent = parse_time_spent(record.get("time_spent"), report, day_first)
+        for day, hours in parse_daily_columns(record, day_first).items():
             time_spent[day] = round(time_spent.get(day, 0.0) + hours, 4)
 
         for day in time_spent:

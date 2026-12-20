@@ -116,6 +116,55 @@ function DeveloperTable({ developers }) {
   )
 }
 
+function TaskDetailTable({ tasks }) {
+  const [developer, setDeveloper] = useState('')
+  const [status, setStatus] = useState('')
+  const rows = tasks || []
+  const developers = [...new Set(rows.map((task) => task.developer))].sort()
+  const visible = rows.filter((task) =>
+    (!developer || task.developer === developer) && (!status || task.status === status))
+  const tone = (value) => value === 'Done' ? 'success'
+    : value === 'Blocked' ? 'danger' : value === 'In-progress' ? 'primary' : 'secondary'
+  return (
+    <div className="mt-4">
+      <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+        <strong>Task details</strong>
+        <div className="d-flex gap-2">
+          <Form.Select size="sm" value={developer} onChange={(e) => setDeveloper(e.target.value)}>
+            <option value="">All developers</option>
+            {developers.map((name) => <option key={name} value={name}>{name}</option>)}
+          </Form.Select>
+          <Form.Select size="sm" value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="">All statuses</option>
+            {['To Do', 'In-progress', 'Done', 'Blocked'].map((value) =>
+              <option key={value} value={value}>{value}</option>)}
+          </Form.Select>
+        </div>
+      </div>
+      <Table responsive hover size="sm" className="align-middle">
+        <thead><tr>
+          <th>Developer</th><th>Task</th><th>Sprint</th><th>Status</th>
+          <th>Start</th><th>End</th><th>Hours</th><th>Est.</th><th>Remaining</th>
+        </tr></thead>
+        <tbody>
+          {visible.map((task, index) => (
+            <tr key={`${task.developer}-${task.task}-${index}`}>
+              <td>{task.developer}</td><td className="fw-semibold">{task.task}</td>
+              <td>{task.sprint || '—'}</td>
+              <td><Badge bg={tone(task.status)}>{task.status}</Badge></td>
+              <td>{task.start_date || '—'}</td><td>{task.end_date || '—'}</td>
+              <td>{asNumber(task.hours)}</td>
+              <td>{task.estimate_hours == null ? '—' : asNumber(task.estimate_hours)}</td>
+              <td>{task.remaining_hours == null ? '—' : asNumber(task.remaining_hours)}</td>
+            </tr>
+          ))}
+          {visible.length === 0 && <tr><td colSpan={9} className="text-muted">No matching tasks</td></tr>}
+        </tbody>
+      </Table>
+    </div>
+  )
+}
+
 function SummaryPanel({ summaries, onSummarize, busy, selected, onToggle, developers }) {
   return (
     <div>
@@ -170,11 +219,25 @@ function SummaryPanel({ summaries, onSummarize, busy, selected, onToggle, develo
 function SettingsDialog({ show, onHide, settings, onSaved }) {
   const [form, setForm] = useState(settings || {})
   const [models, setModels] = useState([])
+  const [connection, setConnection] = useState(null)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
-  useEffect(() => { if (show) { setForm(settings || {}); setError(null); setModels([]) } }, [settings, show])
+  useEffect(() => {
+    if (show) { setForm(settings || {}); setError(null); setModels([]); setConnection(null) }
+  }, [settings, show])
 
   const update = (key, value) => setForm((prev) => ({ ...prev, [key]: value }))
+  const test = async () => {
+    setBusy(true); setError(null); setConnection(null)
+    try {
+      const payload = { ...form }
+      if (payload.apiKey === '********') delete payload.apiKey
+      const response = await axios.post('/api/settings/test', payload)
+      setConnection(response.data)
+    } catch (err) {
+      setError(err.response?.data?.detail || err.message)
+    } finally { setBusy(false) }
+  }
   const save = async () => {
     setBusy(true); setError(null)
     try {
@@ -255,9 +318,14 @@ function SettingsDialog({ show, onHide, settings, onSaved }) {
         </Row>
         <div className="d-flex align-items-center gap-2 mt-3 flex-wrap">
           <Button variant="outline-secondary" size="sm" disabled={busy} onClick={detect}>
-            {busy ? <Spinner size="sm" animation="border" /> : <i className="bi bi-search me-1" />}
-            Detect models
+            <i className="bi bi-search me-1" />Detect models
           </Button>
+          <Button variant="outline-success" size="sm" disabled={busy} onClick={test}>
+            <i className="bi bi-plug me-1" />Test connection
+          </Button>
+          {connection && (
+            <Badge bg={connection.ok ? 'success' : 'danger'}>{connection.message}</Badge>
+          )}
           {models.length > 0 && (
             <div className="small">
               {models.slice(0, 8).map((m) => (
@@ -318,6 +386,7 @@ function ResultView({ result, summaries, onReset, onSummarize, summarizeBusy, se
           <Tabs defaultActiveKey="tasks" className="mt-3">
             <Tab eventKey="tasks" title={<span><i className="bi bi-list-task me-1" />Tasks</span>}>
               <DeveloperTable developers={result.developers} />
+              <TaskDetailTable tasks={result.tasks} />
             </Tab>
             <Tab eventKey="summary" title={<span><i className="bi bi-stars me-1" />Summary</span>}>
               <SummaryPanel
@@ -346,6 +415,7 @@ export default function App() {
   const [result, setResult] = useState(null)
   const [error, setError] = useState(null)
   const [health, setHealth] = useState(null)
+  const [metricsData, setMetricsData] = useState(null)
   const [reports, setReports] = useState([])
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
@@ -359,10 +429,12 @@ export default function App() {
   const loadMeta = useCallback(() => {
     Promise.allSettled([
       axios.get('/api/health'), axios.get('/api/reports'), axios.get('/api/settings'),
-    ]).then(([h, r, s]) => {
+      axios.get('/api/metrics'),
+    ]).then(([h, r, s, m]) => {
       if (h.status === 'fulfilled') setHealth(h.value.data)
       if (r.status === 'fulfilled') setReports(r.value.data)
       if (s.status === 'fulfilled') setSettings(s.value.data)
+      if (m.status === 'fulfilled') setMetricsData(m.value.data)
     })
   }, [])
   useEffect(() => { loadMeta() }, [loadMeta, refresh])
@@ -372,9 +444,10 @@ export default function App() {
     prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
   ))
 
-  const buildFormData = (includeGate = false) => {
+  const buildFormData = (includeGate = false, runId = null) => {
     const data = new FormData()
     if (file) data.append('file', file)
+    if (runId) data.append('run_id', runId)
     Object.entries(FIELDS).forEach(([key, name]) => {
       const value = form[key]
       if (value !== '' && value !== null && value !== undefined) data.append(name, String(value))
@@ -385,27 +458,30 @@ export default function App() {
 
   const submit = async (kind, includeGate = false) => {
     setError(null)
-    if (!file) { setError('Choose an .xlsx workbook first.'); return }
+    if (!file) { setError('Choose an .xls or .xlsx workbook first.'); return }
     const endpoint = kind === 'validate' ? '/validate' : ''
-    const messages = kind === 'validate'
-      ? ['Reading workbook...', 'Validating rows...', 'Checking quality gate...']
-      : ['Reading workbook...', 'Building reports...', 'Writing PowerPoint deck...']
-    setProgress({ pct: 5, message: messages[0] })
-    let step = 0
-    const timer = setInterval(() => {
-      step = Math.min(messages.length - 1, step + 1)
-      setProgress({ pct: Math.min(90, 15 + step * 25), message: messages[step] })
-    }, 500)
+    const runId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID() : String(Date.now())
+    let source = null
+    try {
+      source = new EventSource(`/api/progress/${runId}`)
+      source.onmessage = (event) => {
+        try {
+          const update = JSON.parse(event.data)
+          setProgress({
+            pct: update.percent ?? Math.round((update.fraction || 0) * 100),
+            message: update.message,
+          })
+        } catch (_) { /* ignore malformed event */ }
+        if (source) source.close()
+      }
+      source.onerror = () => { if (source) source.close() }
+    } catch (_) { /* SSE unavailable; request still works */ }
+    setProgress({ pct: 5, message: 'Starting...' })
     setBusy(kind)
     try {
-      const response = await axios.post(`/api/reports${endpoint}`, buildFormData(includeGate), {
+      const response = await axios.post(`/api/reports${endpoint}`, buildFormData(includeGate, runId), {
         headers: { 'Content-Type': 'multipart/form-data' },
-        onUploadProgress: (event) => {
-          if (event.total) {
-            const pct = Math.round((event.loaded / event.total) * 20)
-            setProgress((prev) => ({ ...prev, pct: Math.max(prev.pct, pct) }))
-          }
-        },
       })
       setResult(response.data)
       setSummaries(null)
@@ -419,7 +495,7 @@ export default function App() {
       if (data?.data_quality) setResult(data)
       setProgress(null)
     } finally {
-      clearInterval(timer)
+      if (source) source.close()
       setBusy(null)
       setTimeout(() => setProgress(null), 700)
     }
@@ -428,7 +504,9 @@ export default function App() {
   const summarize = async () => {
     setError(null); setSummarizeBusy(true)
     try {
-      const data = buildFormData()
+      const runId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID() : String(Date.now())
+      const data = buildFormData(false, runId)
       if (selected.length) data.append('selected', selected.join(','))
       const response = await axios.post('/api/summarize', data, {
         headers: { 'Content-Type': 'multipart/form-data' },
@@ -493,9 +571,9 @@ export default function App() {
           <Card.Body>
             <Form>
               <Form.Group className="mb-3">
-                <Form.Label className="fw-semibold">Sprint workbook (.xlsx)</Form.Label>
+                <Form.Label className="fw-semibold">Sprint workbook (.xls / .xlsx)</Form.Label>
                 <div className="drop-zone">
-                  <Form.Control type="file" accept=".xlsx"
+                  <Form.Control type="file" accept=".xls,.xlsx"
                     onChange={(event) => setFile(event.target.files?.[0] || null)} />
                   <Form.Text className="text-muted">
                     Columns: Developer, Task, Sprint, Status, dates, Time Spent, optional estimates.
@@ -586,7 +664,13 @@ export default function App() {
         <Modal.Body>
           <p className="mb-1"><strong>Sprint Report Studio</strong> v{health?.version || '1.1.0'}</p>
           <p className="text-muted small mb-2">Python reimplementation of the TaskManager reporting application.</p>
-          <p className="mb-0">Developer: <strong>Arpit Sengar</strong></p>
+          <p className="mb-2">Developer: <strong>Arpit Sengar</strong></p>
+          <p className="small text-muted mb-0">
+            Uptime: {metricsData?.uptime_seconds ?? 0}s · Reports:{' '}
+            {metricsData?.counters?.reports_generated ?? 0} · LLM calls:{' '}
+            {metricsData?.counters?.llm_requests ?? 0} · Cache hits:{' '}
+            {metricsData?.counters?.llm_cache_hits ?? 0}
+          </p>
         </Modal.Body>
         <Modal.Footer><Button onClick={() => setShowAbout(false)}>Close</Button></Modal.Footer>
       </Modal>

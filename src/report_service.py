@@ -18,8 +18,10 @@ from src.cli import _generated_at
 from src.cli import _summary_payload as summary_payload
 from src.excel_repository import ExcelRepository
 from src.llm_service import LLMService
+from src.metrics import metrics
 from src.models import AppConfig, ExecutiveSummary, evaluate_quality_gate
 from src.ppt_service import PPTService
+from src.progress import NoopProgress, ProgressListener
 
 
 class QualityGateError(RuntimeError):
@@ -65,6 +67,24 @@ def new_run_id() -> str:
     return uuid.uuid4().hex[:10]
 
 
+def _tasks_payload(tasks: list[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "developer": task.developer,
+            "task": task.task,
+            "sprint": task.sprint,
+            "status": task.status.value,
+            "start_date": task.start_date.isoformat() if task.start_date else None,
+            "end_date": task.end_date.isoformat() if task.end_date else None,
+            "hours": task.total_hours,
+            "estimate_hours": task.estimate_hours,
+            "story_points": task.story_points,
+            "remaining_hours": task.remaining_effort,
+        }
+        for task in tasks
+    ]
+
+
 def _issues_payload(quality: Any) -> list[dict[str, Any]]:
     return [
         {
@@ -79,8 +99,14 @@ def _issues_payload(quality: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _prepare(config: AppConfig, run_id: str) -> tuple[list[Any], ExecutiveSummary, list[str], dict[str, Any], Any]:
-    ingestion = ExcelRepository(config).load(as_of=config.runtime.as_of)
+def _prepare(
+    config: AppConfig,
+    run_id: str,
+    listener: ProgressListener | None = None,
+) -> tuple[list[Any], ExecutiveSummary, list[str], dict[str, Any], Any]:
+    progress = listener or NoopProgress()
+    ingestion = ExcelRepository(config).load(as_of=config.runtime.as_of, listener=progress)
+    progress.on_progress(0.75, "Aggregating rollups")
     tasks = list(ingestion.tasks)
     executive = ExecutiveSummary.from_tasks(
         tasks,
@@ -102,25 +128,41 @@ def describe_config(config: AppConfig, run_id: str | None = None) -> dict[str, A
     return config_summary(config, run_id or new_run_id())
 
 
-def validate(config: AppConfig, options: ReportOptions) -> dict[str, Any]:
+def validate(
+    config: AppConfig,
+    options: ReportOptions,
+    listener: ProgressListener | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
     """Run ingestion + gating only; never calls an LLM or writes a deck."""
     apply_options(config, options)
-    run_id = new_run_id()
-    tasks, executive, violations, gate, quality = _prepare(config, run_id)
+    run_id = run_id or new_run_id()
+    progress = listener or NoopProgress()
+    tasks, executive, violations, gate, quality = _prepare(config, run_id, progress)
+    progress.on_progress(0.9, "Checking quality gate")
     payload = summary_payload(config, executive, quality, run_id, {}, gate)
     payload["data_quality"]["issues"] = _issues_payload(quality)
     payload["status"] = "failed" if violations else "valid"
     payload["task_count"] = len(tasks)
+    payload["tasks"] = _tasks_payload(tasks)
+    metrics.record("validations")
+    progress.on_progress(1.0, "Validation complete")
     return payload
 
 
 def summarize(
-    config: AppConfig, options: ReportOptions, developers: list[str] | None = None
+    config: AppConfig,
+    options: ReportOptions,
+    developers: list[str] | None = None,
+    listener: ProgressListener | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Generate per-developer narratives only (web UI's 'Summarize selected')."""
     apply_options(config, options)
-    run_id = new_run_id()
-    _, executive, _, gate, _ = _prepare(config, run_id)
+    run_id = run_id or new_run_id()
+    progress = listener or NoopProgress()
+    _, executive, _, gate, _ = _prepare(config, run_id, progress)
+    progress.on_progress(0.8, "Generating insights")
     selected = set(developers or [r.developer for r in executive.developers])
     rollups = [r for r in executive.developers if r.developer in selected]
     tasks = list(ExcelRepository(config).load(as_of=config.runtime.as_of).tasks)
@@ -130,6 +172,8 @@ def summarize(
         for rollup in rollups
     ]
     results = llm_service.generate_many(items)
+    metrics.record("summaries")
+    progress.on_progress(1.0, "Summaries complete")
     return {
         "run_id": run_id,
         "quality_gate": gate,
@@ -147,12 +191,17 @@ def summarize(
 
 
 def generate(
-    config: AppConfig, options: ReportOptions, ignore_quality_gate: bool = False
+    config: AppConfig,
+    options: ReportOptions,
+    ignore_quality_gate: bool = False,
+    listener: ProgressListener | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the full pipeline and write the deck to ``config.output.pptx_path``."""
     apply_options(config, options)
-    run_id = new_run_id()
-    tasks, executive, violations, gate, quality = _prepare(config, run_id)
+    run_id = run_id or new_run_id()
+    progress = listener or NoopProgress()
+    tasks, executive, violations, gate, quality = _prepare(config, run_id, progress)
     if not tasks:
         raise NoTasksError("The workbook contains no usable tasks")
     if violations and not ignore_quality_gate:
@@ -165,7 +214,12 @@ def generate(
         (rollup.developer, [t for t in tasks if t.developer == rollup.developer], rollup)
         for rollup in executive.developers
     ]
+    progress.on_progress(0.8, "Generating insights")
     insights = llm_service.generate_many(items)
+    progress.on_progress(0.92, "Writing PowerPoint deck")
+    sprint_summaries = ExecutiveSummary.from_sprints(
+        tasks, quality=quality, generated_at=executive.generated_at
+    )
 
     deck: Path = PPTService(config).build(
         tasks=tasks,
@@ -175,10 +229,15 @@ def generate(
         output_path=config.output.pptx_path,
         run_id=run_id,
         template_path=config.output.pptx_template_path,
+        sprint_summaries=sprint_summaries,
     )
 
     payload = summary_payload(config, executive, quality, run_id, insights, gate)
     payload["data_quality"]["issues"] = _issues_payload(quality)
     payload["status"] = "generated"
     payload["output"] = str(deck)
+    payload["tasks"] = _tasks_payload(tasks)
+    payload["sprints"] = [summary.sprint for summary in sprint_summaries]
+    metrics.record("reports_generated")
+    progress.on_progress(1.0, "Report complete")
     return payload

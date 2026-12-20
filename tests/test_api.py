@@ -40,6 +40,14 @@ def _files(upload: tuple[str, bytes]) -> dict[str, tuple[str, bytes, str]]:
     }
 
 
+def test_metrics(client: TestClient) -> None:
+    response = client.get("/api/metrics")
+    assert response.status_code == 200
+    payload = response.json()
+    assert "counters" in payload
+    assert payload["counters"].get("api_requests", 0) >= 1
+
+
 def test_health_and_config(client: TestClient) -> None:
     health = client.get("/api/health")
     assert health.status_code == 200
@@ -65,8 +73,15 @@ def test_generate_and_download(client: TestClient, upload: tuple[str, bytes]) ->
     payload = response.json()
     assert payload["status"] == "generated"
     assert payload["download_url"].startswith("/api/reports/")
+    assert len(payload["tasks"]) == 2
 
     report_id = payload["report_id"]
+    job = client.get(f"/api/jobs/{report_id}")
+    assert job.status_code == 200
+    assert job.json()["status"] == "complete"
+    task_rows = client.get(f"/api/reports/{report_id}/tasks")
+    assert task_rows.status_code == 200
+    assert len(task_rows.json()) == 2
     manifest = client.get(f"/api/reports/{report_id}")
     assert manifest.status_code == 200
     assert manifest.json()["report_id"] == report_id
@@ -132,6 +147,38 @@ def test_settings_endpoints(
     assert updated.status_code == 200
     assert updated.json()["model"] == "gpt-4o"
     assert Settings.load(location).provider().value == "openai"
+
+
+def test_cleanup_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports = tmp_path / "reports"
+    uploads = tmp_path / "uploads"
+    reports.mkdir(); uploads.mkdir()
+    monkeypatch.setattr(api, "REPORTS", reports)
+    monkeypatch.setattr(api, "UPLOADS", uploads)
+    for index in range(8):
+        (reports / f"r{index}").mkdir()
+    old = uploads / "old.xlsx"
+    old.touch()
+    import os
+    import time
+    old_time = time.time() - 10 * 86400
+    os.utime(old, (old_time, old_time))
+
+    removed = api.cleanup_workspace(max_reports=3)
+    assert removed >= 5
+    assert len(list(reports.iterdir())) == 3
+    assert not old.exists()
+
+
+def test_connection_endpoint(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Settings, "test_connection", lambda self: (True, "Connected"))
+    response = client.post("/api/settings/test", json={"llmProvider": "ollama"})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "message": "Connected"}
 
 
 def test_summarize_endpoint(client: TestClient, upload: tuple[str, bytes]) -> None:

@@ -79,6 +79,7 @@ class PPTService:
         output_path: Path,
         run_id: str,
         template_path: Path | None = None,
+        sprint_summaries: list[ExecutiveSummary] | None = None,
     ) -> Path:
         prs = self._load_presentation(template_path)
         self._read_theme(prs)
@@ -90,7 +91,8 @@ class PPTService:
         if self._has_marker_template(prs):
             return self._export_markers(prs, tasks, executive, insights, output_path, run_id)
 
-        self._add_executive_slide(prs, executive)
+        for summary in sprint_summaries or [executive]:
+            self._add_executive_slide(prs, summary)
 
         by_developer: dict[str, list[Task]] = {}
         for task in tasks:

@@ -24,6 +24,7 @@ from typing import Any
 
 from tenacity import Retrying, stop_after_attempt, wait_exponential
 
+from src.metrics import metrics
 from src.models import (
     DeveloperRollup,
     LLMConfig,
@@ -117,10 +118,17 @@ class LLMService:
         )
 
     # -- public API ---------------------------------------------------------- #
+    def ping(self) -> str:
+        """Minimal provider call used by the Settings 'Test connection' action."""
+        content, _ = self._complete("Reply with OK")
+        return content
+
     def generate(self, developer: str, tasks: list[Task], rollup: DeveloperRollup) -> LLMResult:
         """Generate validated insights with cache, retries and fallback."""
         prompt = self._user_prompt(developer, tasks, rollup)
+        metrics.record("llm_requests")
         if not self.is_available():
+            metrics.record("llm_fallbacks")
             logger.info(
                 "LLM disabled or credentials missing; using deterministic summary",
                 extra={"developer": developer, "provider": self.config.provider},
@@ -132,12 +140,14 @@ class LLMService:
             with self._cache_lock:
                 cached = self._cache.get(key)
             if cached is not None:
+                metrics.record("llm_cache_hits")
                 logger.debug("LLM memory cache hit", extra={"developer": developer})
                 return LLMResult(cached.insights, cached=True, usage=cached.usage)
 
         if self.config.cache_enabled:
             persisted = self._read_disk(key)
             if persisted is not None:
+                metrics.record("llm_cache_hits")
                 logger.debug("LLM disk cache hit", extra={"developer": developer})
                 with self._cache_lock:
                     self._cache[key] = persisted
@@ -149,6 +159,8 @@ class LLMService:
                 self._throttle()
                 content, usage = self._complete(prompt)
                 insights = self._parse(content)
+                metrics.record("llm_successes")
+                metrics.record("llm_tokens", usage.total_tokens)
                 result = LLMResult(insights, cached=False, usage=usage)
                 if self.config.cache_enabled:
                     with self._cache_lock:
@@ -174,6 +186,7 @@ class LLMService:
                     extra={"developer": developer, "attempt": attempt, "error": str(exc)},
                 )
 
+        metrics.record("llm_fallbacks")
         logger.error(
             "LLM unavailable after retries; using deterministic fallback",
             extra={"developer": developer, "error": str(last_error)},

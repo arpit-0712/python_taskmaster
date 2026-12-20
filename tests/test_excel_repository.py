@@ -12,6 +12,7 @@ import pytest
 from src.excel_repository import (
     ExcelRepository,
     coerce_date,
+    is_ambiguous_date,
     normalize_header,
     parse_daily_columns,
     parse_time_spent,
@@ -75,6 +76,13 @@ class TestCoerceDate:
     def test_string_and_unparseable(self) -> None:
         assert coerce_date("2026/06/01") == date(2026, 6, 1)
         assert coerce_date("not a date") is None
+
+    def test_day_first_and_ambiguous_detection(self) -> None:
+        assert is_ambiguous_date("03-04-2026")
+        assert not is_ambiguous_date("25-04-2026")
+        assert not is_ambiguous_date("2026-04-03")
+        assert coerce_date("03-04-2026") == date(2026, 4, 3)
+        assert coerce_date("03-04-2026", day_first=False) == date(2026, 3, 4)
 
     def test_header_normalization(self) -> None:
         assert normalize_header("Assigned Date ") == "assigned_date"
@@ -159,6 +167,38 @@ class TestRepository:
         result = ExcelRepository(build_config(path)).load()
         assert len(result.tasks) == 1
         assert result.tasks[0].status is SprintStatus.TO_DO
+
+    def test_ambiguous_date_is_reported(self, make_workbook: Callable[..., Path]) -> None:
+        rows = [
+            ("Ada", "T1", "S", "Done", None, "03-04-2026", "04-04-2026",
+             "04-04-2026: 2h", 4, 2, None),
+        ]
+        result = ExcelRepository(build_config(make_workbook(rows))).load()
+        assert "AMBIGUOUS_DATE" in result.quality.counts_by_code()
+        assert result.tasks[0].start_date == date(2026, 4, 3)
+
+    def test_legacy_xls_workbook(self, tmp_path: Path) -> None:
+        import xlwt
+
+        path = tmp_path / "legacy.xls"
+        book = xlwt.Workbook()
+        sheet = book.add_sheet("Sprint")
+        headers = [
+            "Developer", "Task", "Sprint", "Status", "Assigned Date",
+            "Start Date", "End Date", "Time Spent", "2026-06-01",
+        ]
+        for column, header in enumerate(headers):
+            sheet.write(0, column, header)
+        sheet.write(1, 0, "Ada")
+        sheet.write(1, 1, "Legacy task")
+        sheet.write(1, 2, "S1")
+        sheet.write(1, 3, "Done")
+        sheet.write(1, 8, 3)
+        book.save(str(path))
+
+        result = ExcelRepository(build_config(path)).load()
+        assert len(result.tasks) == 1
+        assert result.tasks[0].time_spent == {date(2026, 6, 1): 3.0}
 
     def test_missing_required_columns(self, make_workbook: Callable[..., Path]) -> None:
         path = make_workbook([("T",)], headers=["Task"])

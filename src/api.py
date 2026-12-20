@@ -10,18 +10,24 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
+import threading
+import time
 from datetime import date
 from pathlib import Path
+from queue import Empty
 from typing import Any, cast
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from src import __version__, report_service
+from src.metrics import metrics
 from src.models import AppConfig
+from src.progress import ProgressHub
 from src.report_service import QualityGateError, ReportOptions
 from src.settings_service import Settings, SettingsError
 
@@ -32,7 +38,21 @@ UPLOADS = WORKSPACE / "uploads"
 REPORTS = WORKSPACE / "reports"
 DIST = ROOT / "web" / "dist"
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
-_GENERATION_LOCK = asyncio.Lock()
+_job_lock_guard = threading.Lock()
+_job_locks: dict[str, asyncio.Lock] = {}
+_jobs: dict[str, dict[str, Any]] = {}
+progress_hub = ProgressHub()
+
+
+def job_lock(key: str) -> asyncio.Lock:
+    """Per-output lock: distinct reports can generate in parallel."""
+    with _job_lock_guard:
+        return _job_locks.setdefault(key, asyncio.Lock())
+
+
+def set_job_status(run_id: str, status: str, **details: Any) -> None:
+    with _job_lock_guard:
+        _jobs[run_id] = {"run_id": run_id, "status": status, **details}
 
 for directory in (UPLOADS, REPORTS):
     directory.mkdir(parents=True, exist_ok=True)
@@ -45,6 +65,41 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def count_requests(request: Request, call_next: Any) -> Any:
+    metrics.record("api_requests")
+    return await call_next(request)
+
+
+def cleanup_workspace(max_reports: int = 50, ttl_seconds: int = 7 * 86400) -> int:
+    """Keep the newest reports and remove old uploads. Returns removed count."""
+    removed = 0
+    reports = sorted(
+        (path for path in REPORTS.iterdir() if path.is_dir()),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in reports[max_reports:]:
+        shutil.rmtree(stale, ignore_errors=True)
+        removed += 1
+    now = time.time()
+    for upload in UPLOADS.iterdir():
+        try:
+            if now - upload.stat().st_mtime > ttl_seconds or not upload.is_file():
+                upload.unlink(missing_ok=True)
+                removed += 1
+        except OSError:  # pragma: no cover - filesystem races
+            continue
+    return removed
+
+
+def _upload_suffix(filename: str | None) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in {".xls", ".xlsx"}:
+        raise HTTPException(status_code=400, detail="Only .xls/.xlsx workbooks are supported")
+    return suffix
 
 
 def _parse_date(value: str | None, field: str) -> date | None:
@@ -108,6 +163,37 @@ async def health() -> dict[str, Any]:
     }
 
 
+@app.get("/api/progress/{run_id}")
+async def progress_stream(run_id: str) -> StreamingResponse:
+    """Server-Sent Events stream of real pipeline progress for one run."""
+    subscriber = progress_hub.subscribe(run_id)
+
+    async def events() -> Any:
+        try:
+            while True:
+                try:
+                    event = subscriber.get_nowait()
+                except Empty:
+                    await asyncio.sleep(0.2)
+                    continue
+                yield "data: " + json.dumps(event, default=str) + "\n\n"
+                if float(event.get("fraction", 0)) >= 1:
+                    break
+        finally:
+            progress_hub.unsubscribe(run_id)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/metrics")
+async def get_metrics() -> dict[str, Any]:
+    return metrics.snapshot()
+
+
 @app.get("/api/config")
 async def config() -> dict[str, Any]:
     return report_service.describe_config(AppConfig.from_yaml(BASE_CONFIG))
@@ -150,6 +236,13 @@ async def detect_models(payload: dict[str, Any] | None = None) -> dict[str, Any]
     return {"models": models}
 
 
+@app.post("/api/settings/test")
+async def test_connection(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    settings = Settings.model_validate(payload) if payload else Settings.load()
+    ok, message = await run_in_threadpool(settings.test_connection)
+    return {"ok": ok, "message": message}
+
+
 @app.post("/api/summarize")
 async def summarize_selected(
     file: UploadFile = File(...),
@@ -159,18 +252,19 @@ async def summarize_selected(
     as_of: str | None = Form(None),
     llm_enabled: str | None = Form(None),
     selected: str | None = Form(None),
+    run_id: str | None = Form(None),
 ) -> dict[str, Any]:
-    if not (file.filename or "").lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Only .xlsx workbooks are supported")
+    suffix = _upload_suffix(file.filename)
     options = _options(sprint, start_date, end_date, as_of, llm_enabled)
-    report_id = report_service.new_run_id()
-    upload = UPLOADS / f"{report_id}.xlsx"
+    report_id = run_id or report_service.new_run_id()
+    upload = UPLOADS / f"{report_id}{suffix}"
     upload.write_bytes(await file.read())
     config = _config_for(upload, WORKSPACE / "uploads" / f"{report_id}.pptx")
     developers = [name.strip() for name in (selected or "").split(",") if name.strip()]
     try:
         return await run_in_threadpool(
-            report_service.summarize, config, options, developers or None
+            report_service.summarize, config, options, developers or None,
+            progress_hub.listener(report_id), report_id,
         )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -184,16 +278,18 @@ async def validate_report(
     end_date: str | None = Form(None),
     as_of: str | None = Form(None),
     llm_enabled: str | None = Form(None),
+    run_id: str | None = Form(None),
 ) -> dict[str, Any]:
-    if not (file.filename or "").lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Only .xlsx workbooks are supported")
+    suffix = _upload_suffix(file.filename)
     options = _options(sprint, start_date, end_date, as_of, llm_enabled)
-    report_id = report_service.new_run_id()
-    upload = UPLOADS / f"{report_id}.xlsx"
+    report_id = run_id or report_service.new_run_id()
+    upload = UPLOADS / f"{report_id}{suffix}"
     upload.write_bytes(await file.read())
     config = _config_for(upload, WORKSPACE / "uploads" / f"{report_id}.pptx")
     try:
-        return await run_in_threadpool(report_service.validate, config, options)
+        return await run_in_threadpool(
+            report_service.validate, config, options, progress_hub.listener(report_id), report_id
+        )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -207,34 +303,41 @@ async def generate_report(
     as_of: str | None = Form(None),
     llm_enabled: str | None = Form(None),
     ignore_quality_gate: str | None = Form(None),
+    run_id: str | None = Form(None),
 ) -> Any:
-    if not (file.filename or "").lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Only .xlsx workbooks are supported")
+    suffix = _upload_suffix(file.filename)
     options = _options(sprint, start_date, end_date, as_of, llm_enabled)
-    report_id = report_service.new_run_id()
-    upload = UPLOADS / f"{report_id}.xlsx"
+    report_id = run_id or report_service.new_run_id()
+    upload = UPLOADS / f"{report_id}{suffix}"
     upload.write_bytes(await file.read())
     output = REPORTS / report_id / "sprint_report.pptx"
     config = _config_for(upload, output)
     ignore_gate = _parse_bool(ignore_quality_gate) or False
-
+    set_job_status(report_id, "queued", output=str(output))
     try:
-        async with _GENERATION_LOCK:
+        async with job_lock(str(output)):
+            set_job_status(report_id, "running", output=str(output))
             if not ignore_gate:
                 preview = await run_in_threadpool(report_service.validate, config, options)
                 if preview["status"] == "failed":
+                    set_job_status(report_id, "failed", reason="quality gate")
                     return JSONResponse(
                         status_code=422,
                         content={**preview, "detail": "Data-quality gate failed"},
                     )
             payload = await run_in_threadpool(
-                report_service.generate, config, options, ignore_gate
+                report_service.generate, config, options, ignore_gate,
+                progress_hub.listener(report_id), report_id,
             )
+            set_job_status(report_id, "complete", output=str(output))
     except QualityGateError as exc:
+        set_job_status(report_id, "failed", reason=str(exc))
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except report_service.NoTasksError as exc:
+        set_job_status(report_id, "failed", reason=str(exc))
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (ValueError, OSError) as exc:
+        set_job_status(report_id, "failed", reason=str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     manifest = {
@@ -245,11 +348,14 @@ async def generate_report(
     (REPORTS / report_id / "manifest.json").write_text(
         json.dumps(manifest, indent=2, default=str), encoding="utf-8"
     )
+    upload.unlink(missing_ok=True)  # no reason to retain source workbooks
+    cleanup_workspace()
     return manifest
 
 
 @app.get("/api/reports")
 async def list_reports() -> list[dict[str, Any]]:
+    cleanup_workspace()
     summaries: list[dict[str, Any]] = []
     for manifest_path in REPORTS.glob("*/manifest.json"):
         try:
@@ -275,6 +381,25 @@ async def get_report(report_id: str) -> dict[str, Any]:
     if not manifest.is_file():
         raise HTTPException(status_code=404, detail="Manifest not found")
     return cast(dict[str, Any], json.loads(manifest.read_text(encoding="utf-8")))
+
+
+@app.get("/api/jobs/{run_id}")
+async def job_status(run_id: str) -> dict[str, Any]:
+    with _job_lock_guard:
+        status = _jobs.get(run_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return status
+
+
+@app.get("/api/reports/{report_id}/tasks")
+async def report_tasks(report_id: str) -> list[dict[str, Any]]:
+    directory = _safe_report_dir(report_id)
+    manifest = directory / "manifest.json"
+    if not manifest.is_file():
+        raise HTTPException(status_code=404, detail="Manifest not found")
+    data = cast(dict[str, Any], json.loads(manifest.read_text(encoding="utf-8")))
+    return data.get("tasks", [])
 
 
 @app.get("/api/reports/{report_id}/download")

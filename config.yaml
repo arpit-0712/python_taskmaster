@@ -9,6 +9,7 @@ input:
   excel_path: "data/sprint_data.xlsx"
   sheet_name: 0            # sheet index (0) or name ("Sprint")
   header_row: 0            # zero-based row containing column headers
+  day_first: true          # ambiguous dates: dd-MM-yyyy (true) vs MM-dd-yyyy (false)
 
 output:
   pptx_path: "output/sprint_report.pptx"

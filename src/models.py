@@ -87,6 +87,7 @@ class InputConfig(BaseModel):
     excel_path: Path
     sheet_name: str | int = 0
     header_row: int = Field(default=0, ge=0)
+    day_first: bool = True  # interpret ambiguous dd/mm vs mm/dd as day-first
 
 
 class OutputConfig(BaseModel):
@@ -489,6 +490,24 @@ class ExecutiveSummary:
     generated_at: datetime
     quality_counts: dict[str, int]
     skipped_rows: int
+
+    @classmethod
+    def from_sprints(
+        cls,
+        tasks: list[Task],
+        quality: DataQualityReport | None = None,
+        generated_at: datetime | None = None,
+    ) -> list[ExecutiveSummary]:
+        """One executive summary per sprint present in the workbook."""
+        groups: dict[str, list[Task]] = {}
+        for task in tasks:
+            groups.setdefault(task.sprint, []).append(task)
+        if not groups:
+            return [cls.from_tasks([], "All Sprints", quality, generated_at)]
+        return [
+            cls.from_tasks(group, name, quality, generated_at)
+            for name, group in sorted(groups.items())
+        ]
 
     @classmethod
     def from_tasks(

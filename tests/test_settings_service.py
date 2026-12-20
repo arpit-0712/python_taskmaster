@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Self
 
@@ -43,6 +44,14 @@ def test_save_load_roundtrip(tmp_path: Path) -> None:
     assert loaded.model == "llama-3.1-70b"
     assert loaded.api_key == "secret"
     assert loaded.provider() is LlmProvider.OPENAI
+
+
+def test_save_is_atomic_and_private(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    Settings().save(path)
+    assert list(tmp_path.glob(".config_*.json")) == []
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_provider_aliases() -> None:
