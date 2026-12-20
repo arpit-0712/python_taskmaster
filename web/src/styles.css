@@ -1,0 +1,101 @@
+:root {
+  --brand: #1f3864;
+  --accent: #2980b9;
+}
+
+body {
+  background: #f4f6f9;
+  color: #24313f;
+}
+
+.app-header {
+  background: linear-gradient(120deg, var(--brand), var(--accent));
+  color: #fff;
+  padding: 1.6rem 0 1.3rem;
+  margin-bottom: 1.5rem;
+  box-shadow: 0 2px 12px rgba(31, 56, 100, 0.25);
+}
+
+.app-header h1 {
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+
+.app-card {
+  border: 0;
+  border-radius: 14px;
+  box-shadow: 0 4px 18px rgba(31, 56, 100, 0.08);
+}
+
+.kpi-card {
+  border-left: 4px solid var(--accent);
+}
+
+.kpi-value {
+  font-size: 1.7rem;
+  font-weight: 700;
+  color: var(--brand);
+}
+
+.kpi-label {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #6c7a89;
+}
+
+.drop-zone {
+  border: 2px dashed #b8c6d6;
+  border-radius: 10px;
+  padding: 0.75rem;
+  background: #fbfdff;
+}
+
+.issue-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.issue-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+}
+
+.table thead th {
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #6c7a89;
+}
+
+.status-pill {
+  min-width: 4.5rem;
+}
+
+.result-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.loading-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: rgba(20, 34, 58, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(2px);
+}
+
+.loading-card {
+  width: min(440px, 90vw);
+  padding: 0.5rem;
+}
+
+footer {
+  color: #8a97a5;
+  font-size: 0.82rem;
+  padding: 1.5rem 0;
+}

@@ -1,0 +1,60 @@
+# =============================================================================
+# Sprint Reporting - Externalized Configuration
+# All paths are resolved relative to this file's directory unless absolute.
+# Values may use ${ENV_VAR} or ${ENV_VAR:-default}. Any setting can be overridden
+# with SPRINT_<SECTION>__<KEY> (e.g. SPRINT_LLM__MODEL) or a config.<profile>.yaml.
+# =============================================================================
+
+input:
+  excel_path: "data/sprint_data.xlsx"
+  sheet_name: 0            # sheet index (0) or name ("Sprint")
+  header_row: 0            # zero-based row containing column headers
+
+output:
+  pptx_path: "output/sprint_report.pptx"
+  pptx_template_path: "templates/template.pptx"  # optional; blank deck if absent
+  overwrite: true          # false -> refuse to overwrite an existing deck
+
+# Optional global filters applied to ingestion (CLI flags override these).
+filters:
+  sprint: null             # e.g. "Sprint 12"
+  start_date: null         # e.g. 2026-06-01
+  end_date: null           # e.g. 2026-06-30
+
+llm:
+  enabled: true            # set false for fully deterministic offline runs
+  provider: "openai"       # openai | anthropic | ollama | azure | custom
+  model: "gpt-4o-mini"     # for ollama use e.g. "llama3" -> "ollama/llama3"
+  base_url: null           # for ollama set "http://localhost:11434"
+  api_key_env: "OPENAI_API_KEY"   # env var holding the API key
+  api_version: null        # Azure only (defaults to 2024-06-01)
+  temperature: 0.2
+  top_p: 1.0
+  max_tokens: 800
+  seed: null               # deterministic sampling when supported
+  timeout: 30              # seconds per request
+  retries: 3               # retry attempts on transient + parse failures
+  response_format: "json_schema"  # json_schema | json_object | none
+  cache_enabled: true      # in-memory + on-disk prompt dedup across runs
+  cache_dir: ".cache/llm"  # persistent cache; relative to this config file
+  cache_ttl_seconds: null  # optional expiry (e.g. 86400 for one day)
+  concurrency: 4           # parallel developer insight generation
+  rpm: 60                  # client-side request rate limit
+
+quality:
+  gate_enabled: true       # fail the build when thresholds are exceeded
+  max_error_issues: 0      # allowed error-level data-quality issues
+  max_skipped_rows: 0      # allowed rows dropped during ingestion
+  max_warning_issues: null # optional warning ceiling
+
+runtime:
+  timezone: "UTC"          # timezone used for generated-at stamps
+  as_of: null              # optional deterministic "as of" date (CLI override)
+  profile: null            # loads config.<profile>.yaml overlay
+
+logging:
+  level: "INFO"            # DEBUG | INFO | WARNING | ERROR
+  format: "json"           # "json" or "console"
+  file_path: "output/sprint_report.log"
+  max_bytes: 10485760      # 10 MiB rotating file
+  backup_count: 5
