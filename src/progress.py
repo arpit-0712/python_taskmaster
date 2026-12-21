@@ -36,7 +36,7 @@ class ProgressHub:
     """Thread-safe fan-out of progress events keyed by run ID."""
 
     def __init__(self) -> None:
-        self._subscribers: dict[str, queue.Queue[dict[str, object]]] = {}
+        self._subscribers: dict[str, list[queue.Queue[dict[str, object]]]] = {}
         self._latest: dict[str, dict[str, object]] = {}
         self._lock = threading.Lock()
 
@@ -49,12 +49,21 @@ class ProgressHub:
             last_event = self._latest.get(run_id)
             if last_event is not None:
                 subscriber.put(last_event)
-            self._subscribers[run_id] = subscriber
+            self._subscribers.setdefault(run_id, []).append(subscriber)
             return subscriber
 
-    def unsubscribe(self, run_id: str) -> None:
+    def unsubscribe(
+        self, run_id: str, subscriber: queue.Queue[dict[str, object]] | None = None
+    ) -> None:
         with self._lock:
-            self._subscribers.pop(run_id, None)
+            if subscriber is None:
+                self._subscribers.pop(run_id, None)
+                return
+            subscribers = self._subscribers.get(run_id, [])
+            if subscriber in subscribers:
+                subscribers.remove(subscriber)
+            if not subscribers:
+                self._subscribers.pop(run_id, None)
 
     def publish(self, run_id: str, fraction: float, message: str) -> None:
         event: dict[str, object] = {
@@ -64,9 +73,11 @@ class ProgressHub:
             "message": message,
         }
         with self._lock:
+            # Refresh insertion order so active runs are never FIFO-evicted.
+            self._latest.pop(run_id, None)
             if len(self._latest) >= 128:
                 self._latest.pop(next(iter(self._latest)))
             self._latest[run_id] = event
-            subscriber = self._subscribers.get(run_id)
-        if subscriber is not None:
+            subscribers = list(self._subscribers.get(run_id, []))
+        for subscriber in subscribers:
             subscriber.put(event)

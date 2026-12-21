@@ -85,6 +85,12 @@ class LLMService:
             return f"ollama/{model}"
         if provider in ("anthropic", "azure"):
             return model if model.startswith(f"{provider}/") else f"{provider}/{model}"
+        if provider == "custom" or (provider == "openai" and self.config.base_url):
+            # litellm cannot infer a provider from arbitrary OpenAI-compatible
+            # model names, so make the provider explicit for custom endpoints.
+            if "/" in model:
+                return model
+            return f"openai/{model}"
         return model
 
     @property

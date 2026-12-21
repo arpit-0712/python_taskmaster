@@ -338,6 +338,9 @@ def run(args: argparse.Namespace) -> int:
                 output_path=config.output.pptx_path,
                 run_id=run_id,
                 template_path=config.output.pptx_template_path,
+                sprint_summaries=ExecutiveSummary.from_sprints(
+                    tasks, quality=ingestion.quality, generated_at=executive.generated_at
+                ),
             )
 
         payload = _summary_payload(config, executive, ingestion.quality, run_id, insights, gate)

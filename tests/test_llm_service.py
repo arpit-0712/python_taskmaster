@@ -46,6 +46,16 @@ class TestRouting:
         assert LLMService(LLMConfig(provider="ollama", model="llama3")).litellm_model == "ollama/llama3"
         assert LLMService(LLMConfig(provider="azure", model="dep")).litellm_model == "azure/dep"
 
+    def test_custom_endpoint_prefixes_provider(self) -> None:
+        assert (
+            LLMService(LLMConfig(provider="custom", model="my-model")).litellm_model
+            == "openai/my-model"
+        )
+        assert (
+            LLMService(LLMConfig(provider="openai", model="my-model", base_url="http://localhost:9"))
+            .litellm_model == "openai/my-model"
+        )
+
     def test_response_format_variants(self) -> None:
         schema = LLMService(LLMConfig(response_format="json_schema")).response_format_kwargs
         assert schema["response_format"]["type"] == "json_schema"

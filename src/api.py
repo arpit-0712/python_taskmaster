@@ -53,6 +53,13 @@ def job_lock(key: str) -> asyncio.Lock:
 def set_job_status(run_id: str, status: str, **details: Any) -> None:
     with _job_lock_guard:
         _jobs[run_id] = {"run_id": run_id, "status": status, **details}
+        if len(_jobs) > 500:  # bounded bookkeeping for long-running servers
+            for stale in list(_jobs)[: len(_jobs) - 500]:
+                _jobs.pop(stale, None)
+        if len(_job_locks) > 500:
+            for key, lock in list(_job_locks.items()):
+                if not lock.locked():
+                    _job_locks.pop(key, None)
 
 for directory in (UPLOADS, REPORTS):
     directory.mkdir(parents=True, exist_ok=True)
@@ -82,8 +89,11 @@ def cleanup_workspace(max_reports: int = 50, ttl_seconds: int = 7 * 86400) -> in
         reverse=True,
     )
     for stale in reports[max_reports:]:
-        shutil.rmtree(stale, ignore_errors=True)
-        removed += 1
+        try:
+            shutil.rmtree(stale)
+            removed += 1
+        except OSError:  # pragma: no cover - filesystem races / in-flight job
+            continue
     now = time.time()
     for upload in UPLOADS.iterdir():
         try:
@@ -135,7 +145,7 @@ def _options(
 
 def _config_for(upload_path: Path, deck_path: Path) -> AppConfig:
     deck_path.parent.mkdir(parents=True, exist_ok=True)
-    return AppConfig.from_yaml(
+    config = AppConfig.from_yaml(
         BASE_CONFIG,
         overrides={
             "input": {"excel_path": str(upload_path)},
@@ -143,6 +153,20 @@ def _config_for(upload_path: Path, deck_path: Path) -> AppConfig:
             "logging": {"file_path": None},
         },
     )
+    # Honour LLM settings saved from the web UI. A fresh install (no settings
+    # file) keeps the config.yaml defaults so offline runs stay deterministic.
+    settings_path = Settings.default_location()
+    if settings_path.is_file():
+        Settings.load(settings_path).apply_to(config, deck_path)
+    return config
+
+
+def _run_id(value: str | None) -> str:
+    """Client run ids become filesystem paths, so reject traversal early."""
+    run_id = value or report_service.new_run_id()
+    if not SAFE_ID.fullmatch(run_id):
+        raise HTTPException(status_code=400, detail="Invalid run_id")
+    return run_id
 
 
 def _safe_report_dir(report_id: str) -> Path:
@@ -166,22 +190,28 @@ async def health() -> dict[str, Any]:
 @app.get("/api/progress/{run_id}")
 async def progress_stream(run_id: str) -> StreamingResponse:
     """Server-Sent Events stream of real pipeline progress for one run."""
-    subscriber = progress_hub.subscribe(run_id)
+    if not SAFE_ID.fullmatch(run_id):
+        raise HTTPException(status_code=400, detail="Invalid run_id")
 
     async def events() -> Any:
+        # Subscribe lazily so a client that disconnects before streaming starts
+        # never leaks a subscriber.
+        subscriber = progress_hub.subscribe(run_id)
+        idle_since = time.monotonic()
         try:
-            while True:
+            while time.monotonic() - idle_since < 300:  # no orphaned streams
                 try:
                     event = subscriber.get_nowait()
                 except Empty:
                     await asyncio.sleep(0.2)
                     continue
+                idle_since = time.monotonic()
                 yield "data: " + json.dumps(event, default=str) + "\n\n"
                 fraction = event.get("fraction", 0)
                 if isinstance(fraction, (int, float)) and fraction >= 1:
                     break
         finally:
-            progress_hub.unsubscribe(run_id)
+            progress_hub.unsubscribe(run_id, subscriber)
 
     return StreamingResponse(
         events(),
@@ -212,26 +242,32 @@ async def get_settings() -> dict[str, Any]:
     return _settings_view(Settings.load())
 
 
-@app.put("/api/settings")
-async def save_settings(payload: dict[str, Any]) -> dict[str, Any]:
+def _settings_from_payload(payload: dict[str, Any] | None) -> Settings:
+    """Validate a payload while preserving the masked/persisted API key."""
     current = Settings.load()
-    if payload.get("apiKey") in (None, "", "********"):
-        payload = {**payload, "apiKey": current.api_key}
+    if not payload:
+        return current
+    merged = dict(payload)
+    if merged.get("apiKey") in (None, "", "********"):
+        merged["apiKey"] = current.api_key
     try:
-        settings = Settings.model_validate(payload)
+        return Settings.model_validate(merged)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/settings")
+async def save_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    settings = _settings_from_payload(payload)
     settings.save()
     return _settings_view(settings)
 
 
 @app.post("/api/settings/models")
 async def detect_models(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    settings = _settings_from_payload(payload)
     try:
-        settings = Settings.model_validate(payload) if payload else Settings.load()
         models = await run_in_threadpool(settings.detect_models)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SettingsError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"models": models}
@@ -239,7 +275,7 @@ async def detect_models(payload: dict[str, Any] | None = None) -> dict[str, Any]
 
 @app.post("/api/settings/test")
 async def test_connection(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    settings = Settings.model_validate(payload) if payload else Settings.load()
+    settings = _settings_from_payload(payload)
     ok, message = await run_in_threadpool(settings.test_connection)
     return {"ok": ok, "message": message}
 
@@ -257,7 +293,7 @@ async def summarize_selected(
 ) -> dict[str, Any]:
     suffix = _upload_suffix(file.filename)
     options = _options(sprint, start_date, end_date, as_of, llm_enabled)
-    report_id = run_id or report_service.new_run_id()
+    report_id = _run_id(run_id)
     upload = UPLOADS / f"{report_id}{suffix}"
     upload.write_bytes(await file.read())
     config = _config_for(upload, WORKSPACE / "uploads" / f"{report_id}.pptx")
@@ -283,7 +319,7 @@ async def validate_report(
 ) -> dict[str, Any]:
     suffix = _upload_suffix(file.filename)
     options = _options(sprint, start_date, end_date, as_of, llm_enabled)
-    report_id = run_id or report_service.new_run_id()
+    report_id = _run_id(run_id)
     upload = UPLOADS / f"{report_id}{suffix}"
     upload.write_bytes(await file.read())
     config = _config_for(upload, WORKSPACE / "uploads" / f"{report_id}.pptx")
@@ -308,7 +344,7 @@ async def generate_report(
 ) -> Any:
     suffix = _upload_suffix(file.filename)
     options = _options(sprint, start_date, end_date, as_of, llm_enabled)
-    report_id = run_id or report_service.new_run_id()
+    report_id = _run_id(run_id)
     upload = UPLOADS / f"{report_id}{suffix}"
     upload.write_bytes(await file.read())
     output = REPORTS / report_id / "sprint_report.pptx"
@@ -330,7 +366,6 @@ async def generate_report(
                 report_service.generate, config, options, ignore_gate,
                 progress_hub.listener(report_id), report_id,
             )
-            set_job_status(report_id, "complete", output=str(output))
     except QualityGateError as exc:
         set_job_status(report_id, "failed", reason=str(exc))
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -340,6 +375,9 @@ async def generate_report(
     except (ValueError, OSError) as exc:
         set_job_status(report_id, "failed", reason=str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # keep job state consistent on any failure
+        set_job_status(report_id, "failed", reason=str(exc))
+        raise
 
     manifest = {
         **payload,
@@ -349,6 +387,7 @@ async def generate_report(
     (REPORTS / report_id / "manifest.json").write_text(
         json.dumps(manifest, indent=2, default=str), encoding="utf-8"
     )
+    set_job_status(report_id, "complete", output=str(output))
     upload.unlink(missing_ok=True)  # no reason to retain source workbooks
     cleanup_workspace()
     return manifest

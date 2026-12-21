@@ -19,9 +19,20 @@ WEB_DIR = ROOT / "web"
 DIST_DIR = WEB_DIR / "dist"
 
 
+def _ui_sources_newer() -> bool:
+    """True when any SPA source is newer than the built bundle."""
+    index = DIST_DIR / "index.html"
+    if not index.is_file():
+        return True
+    built_at = index.stat().st_mtime
+    candidates = [WEB_DIR / "package.json", WEB_DIR / "vite.config.js", WEB_DIR / "index.html"]
+    candidates.extend(path for path in (WEB_DIR / "src").rglob("*") if path.is_file())
+    return any(path.is_file() and path.stat().st_mtime > built_at for path in candidates)
+
+
 def build_ui(force: bool = False) -> bool:
-    """Build the React SPA if needed. Returns True when a build is available."""
-    if (DIST_DIR / "index.html").is_file() and not force:
+    """Build the React SPA if missing or stale. Returns True when a build is available."""
+    if (DIST_DIR / "index.html").is_file() and not force and not _ui_sources_newer():
         return True
     npm = shutil.which("npm")
     if npm is None:
@@ -40,7 +51,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Port (default 8000)")
     parser.add_argument("--rebuild-ui", action="store_true", help="Force npm run build")
-    parser.add_argument("--api-only", action="store_true", help="Skip UI build (use Vite dev server)")
+    parser.add_argument(
+        "--api-only", action="store_true",
+        help="Skip the UI build/rebuild (serves an existing web/dist if present)",
+    )
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser tab")
     return parser.parse_args(argv)
 
@@ -58,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 58)
     if ui_ready:
         print(f"  UI:       {url}")
+    elif args.api_only and (DIST_DIR / "index.html").is_file():
+        print(f"  UI:       {url} (existing build; --api-only skipped rebuild)")
     else:
         print("  UI:       not built (API + docs only)")
         print("            run 'npm install && npm run build' in web/")

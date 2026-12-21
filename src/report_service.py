@@ -161,11 +161,10 @@ def summarize(
     apply_options(config, options)
     run_id = run_id or new_run_id()
     progress = listener or NoopProgress()
-    _, executive, _, gate, _ = _prepare(config, run_id, progress)
+    tasks, executive, _, gate, _ = _prepare(config, run_id, progress)
     progress.on_progress(0.8, "Generating insights")
     selected = set(developers or [r.developer for r in executive.developers])
     rollups = [r for r in executive.developers if r.developer in selected]
-    tasks = list(ExcelRepository(config).load(as_of=config.runtime.as_of).tasks)
     llm_service = LLMService(config.llm)
     items = [
         (rollup.developer, [t for t in tasks if t.developer == rollup.developer], rollup)

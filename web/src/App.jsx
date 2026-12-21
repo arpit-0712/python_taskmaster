@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import {
   Alert, Badge, Button, Card, Col, Container, Form, ListGroup, Modal, ProgressBar,
@@ -165,7 +165,7 @@ function TaskDetailTable({ tasks }) {
   )
 }
 
-function SummaryPanel({ summaries, onSummarize, busy, selected, onToggle, developers }) {
+function SummaryPanel({ summaries, onSummarize, busy, selected, onToggle, developers, canSummarize }) {
   return (
     <div>
       <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
@@ -173,7 +173,10 @@ function SummaryPanel({ summaries, onSummarize, busy, selected, onToggle, develo
           <strong>Select developers to summarize</strong>
           <div className="text-muted small">Export always includes every developer.</div>
         </div>
-        <Button variant="outline-primary" size="sm" disabled={busy || !developers?.length} onClick={onSummarize}>
+        <Button variant="outline-primary" size="sm"
+          disabled={busy || !developers?.length || !canSummarize}
+          title={canSummarize ? '' : 'Upload a workbook to summarize (history reports have no source file)'}
+          onClick={onSummarize}>
           {busy ? <Spinner size="sm" animation="border" /> : <i className="bi bi-stars me-1" />}
           Summarize selected
         </Button>
@@ -343,7 +346,7 @@ function SettingsDialog({ show, onHide, settings, onSaved }) {
   )
 }
 
-function ResultView({ result, summaries, onReset, onSummarize, summarizeBusy, selected, onToggle, developers }) {
+function ResultView({ result, summaries, onReset, onSummarize, summarizeBusy, selected, onToggle, developers, canSummarize }) {
   const totals = result.totals || {}
   const gate = result.quality_gate || {}
   return (
@@ -396,6 +399,7 @@ function ResultView({ result, summaries, onReset, onSummarize, summarizeBusy, se
                 selected={selected}
                 onToggle={onToggle}
                 developers={developers || result.developers}
+                canSummarize={canSummarize}
               />
             </Tab>
             <Tab eventKey="quality" title={<span><i className="bi bi-shield-check me-1" />Data quality</span>}>
@@ -425,6 +429,8 @@ export default function App() {
   const [selected, setSelected] = useState([])
   const [progress, setProgress] = useState(null)
   const [refresh, setRefresh] = useState(0)
+  const progressTimer = useRef(null)
+  useEffect(() => () => clearTimeout(progressTimer.current), [])
 
   const loadMeta = useCallback(() => {
     Promise.allSettled([
@@ -458,6 +464,7 @@ export default function App() {
 
   const submit = async (kind, includeGate = false) => {
     setError(null)
+    if (progressTimer.current) { clearTimeout(progressTimer.current); progressTimer.current = null }
     if (!file) { setError('Choose an .xls or .xlsx workbook first.'); return }
     const endpoint = kind === 'validate' ? '/validate' : ''
     const runId = (typeof crypto !== 'undefined' && crypto.randomUUID)
@@ -502,12 +509,14 @@ export default function App() {
     } finally {
       if (source) source.close()
       setBusy(null)
-      setTimeout(() => setProgress(null), 700)
+      progressTimer.current = setTimeout(() => setProgress(null), 700)
     }
   }
 
   const summarize = async () => {
-    setError(null); setSummarizeBusy(true)
+    setError(null)
+    if (!file) { setError('Choose a workbook to summarize.'); return }
+    setSummarizeBusy(true)
     try {
       const runId = (typeof crypto !== 'undefined' && crypto.randomUUID)
         ? crypto.randomUUID() : String(Date.now())
@@ -633,7 +642,7 @@ export default function App() {
               result={result} summaries={summaries} onReset={reset}
               onSummarize={summarize} summarizeBusy={summarizeBusy}
               selected={selected} onToggle={toggleDeveloper}
-              developers={result.developers}
+              developers={result.developers} canSummarize={Boolean(file)}
             />
           </div>
         )}

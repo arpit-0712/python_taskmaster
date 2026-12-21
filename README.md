@@ -100,16 +100,24 @@ metrics. Export always includes every developer, matching the Java `MainView`.
 | Windows Command Prompt | `run.bat` |
 | Any Python 3.11+ install | `python run.py` |
 
-`run.py` is the real cross-platform program: it builds the SPA when needed (npm
-install + `npm run build`), starts the API and opens the browser. The `.sh`, `.ps1`
-and `.bat` files are thin wrappers that locate Python and call it. Native cmd cannot
-execute a `.sh` file directly, which is why all three wrappers are provided.
+`run.py` is the real cross-platform program: it builds the SPA when it is missing
+or any file under `web/src` is newer than `web/dist` (npm install + `npm run build`),
+starts the API and opens the browser. The `.sh`, `.ps1` and `.bat` files are thin
+wrappers that locate Python and call it. Native cmd cannot execute a `.sh` file
+directly, which is why all three wrappers are provided.
 
 Open `http://localhost:8000` (API docs at `/docs`). Useful flags: `--port 9000`,
-`--host 0.0.0.0`, `--no-browser`, `--rebuild-ui`, `--api-only`.
+`--host 0.0.0.0`, `--no-browser`, `--rebuild-ui`, `--api-only` (skips the build;
+an existing `web/dist` is still served).
 
 For UI development, run `python run.py --api-only` and `npm run dev --prefix web`
-(Vite on port 5173 proxies `/api` to the backend).
+(Vite on port 5173 proxies `/api` to `http://127.0.0.1:8000`). For a custom backend
+port, set `VITE_API_TARGET`, e.g. `VITE_API_TARGET=http://127.0.0.1:9000 npm run dev --prefix web`.
+
+Settings saved in the web UI are applied to validation, summarization and report
+generation (the same `~/.taskmanager/config.json` the CLI uses), and "Test
+connection" reuses the stored API key. Without a saved settings file the web
+pipeline keeps the `config.yaml` defaults so fresh/offline installs stay fast.
 
 ### API endpoints
 
@@ -170,8 +178,9 @@ skipped rows and do not cap warnings.
 
 Required columns (aliases accepted; headers normalized):
 
-`Developer`, `Task`, `Sprint`, `Status`, `Assigned Date`, `Start Date`, `End Date`,
-`Time Spent`. Optional: `Estimate Hours`, `Story Points`, `Remaining Hours`.
+`Developer`, `Task`, `Sprint`, `Assigned Date`, `Start Date`, `End Date`, `Time Spent`.
+Optional: `Status` (blank/unknown values degrade to "To Do"), `Estimate Hours`,
+`Story Points`, `Remaining Hours`.
 
 Both `.xlsx` and legacy `.xls` workbooks are supported.
 
@@ -276,10 +285,13 @@ date order, input existence, output writability, overwrite policy and timezone.
 
 ## Quality checks
 
+Install the dev tooling first (`pip install -r requirements.txt` already includes
+it, or use `pip install -e '.[dev]'`):
+
 ```bash
 python -m pytest -q
-python -m ruff check src tests scripts
-python -m mypy src
+python -m ruff check src tests scripts run.py
+python -m mypy src run.py
 python -m pytest --cov=src --cov-report=term-missing
 ```
 

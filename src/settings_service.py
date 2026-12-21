@@ -235,7 +235,7 @@ class Settings(BaseModel):
         config.llm.model = self.resolved_model()
         config.llm.base_url = self.resolved_base_url() or None
         config.llm.api_key = self.resolved_api_key() or None
-        config.llm.api_version = self.api_version or None
+        config.llm.api_version = self.api_version if provider == "azure" else None
         config.llm.temperature = self.temperature
         config.llm.max_tokens = self.max_tokens
         config.llm.timeout = self.request_timeout_seconds
@@ -262,7 +262,7 @@ class Settings(BaseModel):
             model=self.resolved_model(),
             base_url=self.resolved_base_url() or None,
             api_key=self.resolved_api_key() or None,
-            api_version=self.api_version or None,
+            api_version=self.api_version if provider == "azure" else None,
             temperature=self.temperature,
             max_tokens=8,
             timeout=self.request_timeout_seconds,

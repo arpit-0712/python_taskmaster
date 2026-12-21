@@ -20,6 +20,20 @@ def test_hub_publishes_and_unsubscribes() -> None:
     assert subscriber.empty()
 
 
+def test_hub_supports_multiple_subscribers() -> None:
+    hub = ProgressHub()
+    first = hub.subscribe("multi")
+    second = hub.subscribe("multi")
+    hub.listener("multi").on_progress(0.5, "half")
+    assert first.get_nowait()["percent"] == 50
+    assert second.get_nowait()["percent"] == 50
+    hub.unsubscribe("multi", first)
+    hub.listener("multi").on_progress(1.0, "done")
+    assert first.empty()
+    assert second.get_nowait()["percent"] == 100
+    hub.unsubscribe("multi")
+
+
 def test_progress_sse_stream() -> None:
     client = TestClient(api.app)
     api.progress_hub.publish("sse-test", 1.0, "Report complete")

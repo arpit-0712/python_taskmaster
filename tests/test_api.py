@@ -149,6 +149,47 @@ def test_settings_endpoints(
     assert Settings.load(location).provider().value == "openai"
 
 
+def test_invalid_run_id_rejected(client: TestClient, upload: tuple[str, bytes]) -> None:
+    response = client.post(
+        "/api/reports/validate", files=_files(upload), data={"run_id": "../escape"}
+    )
+    assert response.status_code == 400
+
+
+def test_settings_payload_preserves_stored_key(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    location = tmp_path / "config.json"
+    monkeypatch.setattr(Settings, "default_location", staticmethod(lambda: location))
+    Settings(llm_provider="openai", api_key="sk-saved").save(location)
+
+    seen: dict[str, str] = {}
+
+    def fake_test(self: Settings) -> tuple[bool, str]:
+        seen["key"] = self.resolved_api_key()
+        return True, "ok"
+
+    monkeypatch.setattr(Settings, "test_connection", fake_test)
+    response = client.post(
+        "/api/settings/test",
+        json={"llmProvider": "openai", "model": "gpt-4o", "apiKey": "********"},
+    )
+    assert response.status_code == 200
+    assert seen["key"] == "sk-saved"
+
+
+def test_config_for_applies_saved_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    location = tmp_path / "config.json"
+    monkeypatch.setattr(Settings, "default_location", staticmethod(lambda: location))
+    Settings(llm_provider="openai", model="gpt-4o", api_key="sk-saved").save(location)
+    config = api._config_for(location, tmp_path / "deck.pptx")
+    assert config.llm.provider == "openai"
+    assert config.llm.model == "gpt-4o"
+    assert config.llm.api_key == "sk-saved"
+
+
 def test_cleanup_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
