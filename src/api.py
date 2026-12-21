@@ -177,7 +177,8 @@ async def progress_stream(run_id: str) -> StreamingResponse:
                     await asyncio.sleep(0.2)
                     continue
                 yield "data: " + json.dumps(event, default=str) + "\n\n"
-                if float(event.get("fraction", 0)) >= 1:
+                fraction = event.get("fraction", 0)
+                if isinstance(fraction, (int, float)) and fraction >= 1:
                     break
         finally:
             progress_hub.unsubscribe(run_id)
@@ -399,7 +400,8 @@ async def report_tasks(report_id: str) -> list[dict[str, Any]]:
     if not manifest.is_file():
         raise HTTPException(status_code=404, detail="Manifest not found")
     data = cast(dict[str, Any], json.loads(manifest.read_text(encoding="utf-8")))
-    return data.get("tasks", [])
+    tasks = data.get("tasks", [])
+    return cast(list[dict[str, Any]], tasks)
 
 
 @app.get("/api/reports/{report_id}/download")

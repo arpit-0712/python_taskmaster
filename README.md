@@ -27,21 +27,24 @@ python_taskmaster/
 ├── src/
 │   ├── models.py              # Models: enums, Task, rollups, LLMInsights, AppConfig
 │   ├── logging_config.py      # JSON/console logging, rotating file, run correlation
-│   ├── excel_repository.py    # pandas/openpyxl ingestion, validation, quality audit
+│   ├── excel_repository.py    # pandas/openpyxl/xlrd ingestion, validation, quality audit
 │   ├── llm_service.py         # LiteLLM: structured output, retries, cache, telemetry
 │   ├── ppt_service.py         # Theme-aware + {{token}} template deck assembly
-│   ├── settings_service.py    # ~/.taskmanager/config.json + env resolution
+│   ├── settings_service.py    # ~/.taskmanager/config.json (atomic, 0600) + env resolution
 │   ├── report_service.py      # Shared pipeline for CLI + web API
+│   ├── progress.py            # In-process progress hub/listener for SSE updates
+│   ├── metrics.py             # Lightweight runtime counters / telemetry
 │   ├── api.py                 # FastAPI backend for the React UI
 │   └── cli.py                 # Controller: batch + headless --export, locking, JSON
 └── tests/
     ├── conftest.py
-    ├── test_excel_repository.py   # Parsing, normalization, data quality, filters
+    ├── test_excel_repository.py   # Parsing, normalization, data quality, filters, .xls
     ├── test_config.py             # Config interpolation/overrides, DTO validation
     ├── test_llm_service.py        # Routing, structured parsing, retries, caching
     ├── test_ppt_service.py        # Deck structure, pagination, marker templates
-    ├── test_settings_service.py   # JSON settings, provider aliases, env resolution
-    ├── test_api.py                # HTTP endpoints (validate/generate/settings/summary)
+    ├── test_settings_service.py   # JSON settings, atomic/private save, env resolution
+    ├── test_progress.py           # Progress hub replay and SSE stream
+    ├── test_api.py                # HTTP endpoints (validate/generate/settings/summary/jobs/metrics)
     └── test_cli.py                # End-to-end dry-run / JSON / headless export
 ```
 
@@ -59,13 +62,13 @@ python_taskmaster/
 
 | Java reference | Python implementation |
 |---|---|
-| `AppConfig` JSON at `~/.taskmanager/config.json`, env fallbacks | `src/settings_service.py` (`Settings.load/save`, `resolved_*`, provider aliases incl. `groq`/`claude`) |
-| `LlmProvider`, provider clients, `LlmClientFactory.detectModels` | `litellm` + `Settings.detect_models()` (GET settings UI button) |
-| `ExcelImportService` (Developer + Task required, date-headed hours) | `src/excel_repository.py` (status optional, daily columns, quality report) |
-| `LlmSummaryService` + deterministic fallback | `src/llm_service.py` (`LLMInsights` + `fallback`) |
-| `PptExportService` built-in + `{{token}}` template export | `src/ppt_service.py` (theme/placeholder layout + marker cloning; chart slide removed) |
+| `AppConfig` JSON at `~/.taskmanager/config.json`, env fallbacks | `src/settings_service.py` (`Settings.load/save` atomic + `0600`, `resolved_*`, provider aliases incl. `groq`/`claude`) |
+| `LlmProvider`, provider clients, `LlmClientFactory.detectModels` | `litellm` + `Settings.detect_models()` / `Settings.test_connection()` (Settings UI) |
+| `ExcelImportService` (Developer + Task required, date-headed hours) | `src/excel_repository.py` (`.xls`/`.xlsx`, status optional, daily columns, ambiguous-date warnings, quality report) |
+| `LlmSummaryService` + deterministic fallback | `src/llm_service.py` (`LLMInsights` + fallback, cache/usage telemetry) |
+| `PptExportService` built-in + `{{token}}` template export | `src/ppt_service.py` (theme/placeholder layout + marker cloning; per-sprint executive slides; chart slide removed) |
 | `App --export <in.xlsx> [out.pptx] [--template t.pptx] [--no-llm]` | same CLI syntax, exit 0/1/2 |
-| `MainView` (Open, Summarize selected, Export, Settings, About, progress overlay) | React UI (upload, Summarize selected, Generate, Settings/Detect models, About, progress overlay) |
+| `MainView` (Open, Summarize selected, Export, Settings, About, progress overlay) | React UI (upload, validate, real SSE progress, task-detail table, Summarize selected, Generate, Settings/Detect models/Test connection, About/metrics) |
 | JFreeChart burndown | **not replicated by request** |
 
 Headless example:
@@ -81,11 +84,12 @@ is cloned per developer. A `{{chart}}` slide is discarded because charts are dis
 ## Web UI (React + Bootstrap)
 
 The SPA lives in `web/` and is backed by `src/api.py` (FastAPI). It supports workbook
-upload, sprint/date/as-of filters, an LLM toggle, validation, generation, a progress
-overlay with percentages, KPI cards, tabbed Tasks / Summary / Data-quality views,
-developer multi-select with "Summarize selected", report history, download, a Settings
-dialog (with model detection) and an About dialog. Export always includes every
-developer, matching the Java `MainView`.
+upload (`.xls`/`.xlsx`), sprint/date/as-of filters, an LLM toggle, validation,
+generation, real backend progress over SSE (percent + stage), KPI cards, tabbed Tasks
+/ developer rollup / Summary / Data-quality views, a sortable/filterable task-detail
+table, developer multi-select with "Summarize selected", report history, download, a
+Settings dialog (model detection + "Test connection"), and an About dialog with live
+metrics. Export always includes every developer, matching the Java `MainView`.
 
 ### Launch on any terminal
 
@@ -111,14 +115,18 @@ For UI development, run `python run.py --api-only` and `npm run dev --prefix web
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/health`, `/api/config` | Health and effective config |
+| `GET` | `/api/health`, `/api/config`, `/api/metrics` | Health, effective config, in-process counters |
+| `GET` | `/api/progress/{run_id}` | SSE progress stream (percent/stage) for a run |
 | `GET` / `PUT` | `/api/settings` | Read / save `~/.taskmanager/config.json` |
 | `POST` | `/api/settings/models` | Provider model detection |
+| `POST` | `/api/settings/test` | Test the configured LLM connection |
 | `POST` | `/api/summarize` | Narratives for selected developers |
 | `POST` | `/api/reports/validate` | Ingest + quality gate, no LLM or deck |
 | `POST` | `/api/reports` | Generate deck; `422` on a blocking quality gate |
 | `GET` | `/api/reports` | Report history |
 | `GET` | `/api/reports/{id}` | Stored manifest / payload |
+| `GET` | `/api/reports/{id}/tasks` | Task rows for the task-detail table |
+| `GET` | `/api/jobs/{run_id}` | Per-job status (queued/running/complete/failed) |
 | `GET` | `/api/reports/{id}/download` | Download the `.pptx` |
 
 The web pipeline calls `src/report_service.py`, so CLI and UI share ingestion,
@@ -165,11 +173,15 @@ Required columns (aliases accepted; headers normalized):
 `Developer`, `Task`, `Sprint`, `Status`, `Assigned Date`, `Start Date`, `End Date`,
 `Time Spent`. Optional: `Estimate Hours`, `Story Points`, `Remaining Hours`.
 
+Both `.xlsx` and legacy `.xls` workbooks are supported.
+
 `Time Spent` accepts delimited pairs (`"2026-06-01: 4h, 2026-06-02: 2h"`), JSON
 objects/arrays, Python tuples, multi-column daily logs (headers like `2026-06-01`),
 or blank cells. Partial-day entries aggregate by date; negatives clamp to zero.
 Statuses normalize through a canonical enum; dates accept datetimes, Excel serials,
-strings and mixed types; formula cells are read as cached values.
+strings and mixed types; formula cells are read as cached values. Ambiguous numeric
+dates (e.g. `03-04-2026`) follow `input.day_first` (default `true`, day-first) and are
+reported as `AMBIGUOUS_DATE` warnings so the configured convention is explicit.
 
 ### Data-quality auditing
 
@@ -177,7 +189,7 @@ Every anomaly is recorded with a code and surfaced in JSON/dry-run output and on
 executive slide: `UNKNOWN_STATUS`, `MISSING_START_DATE`, `MISSING_END_DATE`,
 `MISSING_IDENTITY`, `INVALID_TASK` (e.g. end before start), `DUPLICATE_TASK`,
 `INVALID_TIME_ENTRY`, `NEGATIVE_HOURS`, `MERGED_PARTIAL_DAY`, `HOURS_OUTSIDE_WINDOW`,
-`MISSING_LOG_DAYS`, `UNPARSEABLE_TIME_SPENT`, `UNSUPPORTED_TIME_SPENT`.
+`MISSING_LOG_DAYS`, `AMBIGUOUS_DATE`, `UNPARSEABLE_TIME_SPENT`, `UNSUPPORTED_TIME_SPENT`.
 A bad row is skipped with an error-level log; it never aborts ingestion.
 
 ## Metrics
@@ -186,6 +198,10 @@ Per developer and team totals: tasks, completion rate, blocked count, logged hou
 estimated hours, remaining effort, and velocity (logged hours per active day).
 Remaining effort uses the explicit `Remaining Hours` value when present, otherwise
 `Estimate Hours - logged hours`.
+
+Runtime telemetry (API requests, validations, report/summary counts, LLM requests/cache
+hits/fallbacks/tokens, rows loaded/skipped, quality issues) is exposed at
+`GET /api/metrics` and shown in the web UI About dialog.
 
 ## LLM providers
 
@@ -219,7 +235,7 @@ repeat provider calls.
 
 | Section | Keys | Purpose |
 |---|---|---|
-| `input` | `excel_path`, `sheet_name`, `header_row` | Workbook location and layout |
+| `input` | `excel_path`, `sheet_name`, `header_row`, `day_first` | Workbook location, layout, ambiguous-date convention |
 | `output` | `pptx_path`, `pptx_template_path`, `overwrite` | Deliverable paths / guard |
 | `filters` | `sprint`, `start_date`, `end_date` | Optional global filters |
 | `llm` | provider settings above | LLM behavior, two-tier caching, limits |
@@ -234,8 +250,10 @@ date order, input existence, output writability, overwrite policy and timezone.
 
 ## PowerPoint output
 
-* **Slide 1 — Team Executive Summary:** KPIs (tasks, completion, blocked, logged,
-  estimated, remaining, velocity), per-developer rollup table, and data-quality counts.
+* **Executive Summary slides:** one per sprint present in the workbook (plus an
+  overall-style summary when there is no sprint grouping), with KPIs (tasks,
+  completion, blocked, logged, estimated, remaining, velocity), per-developer rollup
+  table, and data-quality counts.
 * **Developer slides:** task table with status color coding, estimates, story points
   and dates; paginated across slides for more than 10 tasks; LLM insights box.
 * Branding is read from the template's theme (accent/dark colors and major font);
@@ -250,6 +268,9 @@ date order, input existence, output writability, overwrite policy and timezone.
   locks left by crashed processes are detected by PID and removed automatically.
 * The deck is written to a temp file and atomically replaced, so a failed save never
   corrupts a previous good report.
+* The web API uses per-output job locks (distinct outputs can run in parallel), tracks
+  job status, and cleans up old report/upload workspace files on a retention policy.
+* Settings are persisted atomically with owner-only permissions (`0600` on POSIX).
 * `--as-of` produces deterministic data selection and report timestamps.
 * Structured logs carry a `run_id` context variable, including into LLM worker threads.
 

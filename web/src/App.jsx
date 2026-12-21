@@ -472,10 +472,15 @@ export default function App() {
             pct: update.percent ?? Math.round((update.fraction || 0) * 100),
             message: update.message,
           })
+          if ((update.fraction || 0) >= 1) {
+            source.close()
+            source = null
+          }
         } catch (_) { /* ignore malformed event */ }
-        if (source) source.close()
       }
-      source.onerror = () => { if (source) source.close() }
+      source.onerror = () => {
+        if (source) { source.close(); source = null }
+      }
     } catch (_) { /* SSE unavailable; request still works */ }
     setProgress({ pct: 5, message: 'Starting...' })
     setBusy(kind)
