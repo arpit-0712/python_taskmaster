@@ -59,15 +59,26 @@ _NUMERIC_FIELDS = ("estimate_hours", "story_points", "remaining_hours")
 
 IssueCallback = Callable[[str, str], None]
 
+MAX_EXCEL_SERIAL = 2958465  # 9999-12-31 in the 1900 date system
+MAX_MISSING_LOG_SCAN_DAYS = 366
+
 _PAIR_RE = re.compile(
     r"(?P<date>\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})"
     r"\s*:\s*"
-    r"(?P<hours>[+-]?\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)?",
+    r"(?P<hours>[+-]?\d+(?:[.,]\d+)?)\s*(?:h|hr|hrs|hour|hours)?",
     re.IGNORECASE,
 )
 _DATE_TOKEN_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$|^\d{1,2}[-/]\d{1,2}[-/]\d{4}$")
 _AMBIGUOUS_DATE_RE = re.compile(r"^\s*(\d{1,2})[-/](\d{1,2})[-/]\d{4}\s*$")
-_DATE_HEADER_RE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")
+_DATE_HEADER_RE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$|^\d{1,2}-\d{1,2}-\d{2,4}$")
+_ISO_DATE_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$")
+_DMY_DATE_RE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$")
+_SERIAL_TEXT_RE = re.compile(r"^\d{5,}(?:\.\d+)?$")
+_MONTH_NAME_RE = re.compile(
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", re.IGNORECASE
+)
+_YEAR4_RE = re.compile(r"\b\d{4}\b")
+_DAY_TOKEN_RE = re.compile(r"(?<!\d)\d{1,2}(?!\d)")
 
 
 # --------------------------------------------------------------------------- #
@@ -80,7 +91,7 @@ def normalize_header(value: Any) -> str:
 
 
 def is_blank(value: Any) -> bool:
-    if value is None:
+    if value is None or value is pd.NA or value is pd.NaT:
         return True
     if isinstance(value, float) and math.isnan(value):
         return True
@@ -99,14 +110,24 @@ def is_ambiguous_date(value: Any) -> bool:
 
 
 def excel_serial_to_date(serial: float) -> date:
-    return EXCEL_EPOCH + timedelta(days=float(serial))
+    days = float(serial)
+    if 0 < days < 60:
+        # Excel counts a fictitious 1900-02-29, shifting early serials by one day.
+        days += 1
+    return EXCEL_EPOCH + timedelta(days=days)
+
+
+def _expand_two_digit_year(year: int) -> int:
+    return year + 2000 if year <= 68 else year + 1900
 
 
 def coerce_date(value: Any, day_first: bool = True) -> date | None:
-    """Coerce datetime, date, Excel serial, or string into ``date``.
+    """Strictly coerce datetime, date, Excel serial, or string into ``date``.
 
-    Returns ``None`` for blank/unparseable values rather than raising, so a
-    single malformed cell cannot abort ingestion.
+    Missing date components are never filled from today: arbitrary strings such
+    as ``"2026"`` or ``"Task 42"`` return ``None``. Returns ``None`` for
+    blank/unparseable values rather than raising, so a single malformed cell
+    cannot abort ingestion.
     """
     if is_blank(value):
         return None
@@ -117,24 +138,53 @@ def coerce_date(value: Any, day_first: bool = True) -> date | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        if 1 <= float(value) <= 2958465:
+        serial = float(value)
+        if 1 <= serial <= MAX_EXCEL_SERIAL:
             try:
-                return excel_serial_to_date(float(value))
+                return excel_serial_to_date(serial)
             except (ValueError, OverflowError):
                 return None
         return None
     text = str(value).strip()
-    if re.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}", text):
-        # Year-first ISO strings must not be reordered by dayfirst=True.
+    match = _ISO_DATE_RE.match(text)
+    if match:
+        # Year-first ISO strings must not be reordered by day_first.
         try:
-            return date.fromisoformat(text.replace("/", "-")[:10])
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
         except ValueError:
-            pass
-    try:
-        return cast(date, dateutil_parser.parse(text, fuzzy=True, dayfirst=day_first).date())
-    except (ValueError, TypeError, OverflowError):
-        logger.debug("Could not parse date value", extra={"value": repr(value)})
+            return None
+    match = _DMY_DATE_RE.match(text)
+    if match:
+        first, second = int(match.group(1)), int(match.group(2))
+        year_text = match.group(3)
+        year = int(year_text) if len(year_text) == 4 else _expand_two_digit_year(int(year_text))
+        day, month = (first, second) if day_first else (second, first)
+        if not 1 <= month <= 12 and first > 12 and second <= 12:
+            day, month = first, second  # first > 12 can only be a day
+        try:
+            return date(year, month, day)
+        except ValueError:
+            return None
+    if _SERIAL_TEXT_RE.match(text):
+        serial = float(text)
+        if 1 <= serial <= MAX_EXCEL_SERIAL:
+            try:
+                return excel_serial_to_date(serial)
+            except (ValueError, OverflowError):
+                return None
         return None
+    # Month-name strings require an explicit 4-digit year, month name and day.
+    years = _YEAR4_RE.findall(text)
+    day_tokens = _DAY_TOKEN_RE.findall(text)
+    if _MONTH_NAME_RE.search(text) and len(years) == 1 and day_tokens:
+        try:
+            parsed = dateutil_parser.parse(text, fuzzy=False, dayfirst=day_first)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if parsed.year == int(years[0]) and parsed.day in {int(token) for token in day_tokens}:
+            return cast(date, parsed.date())
+    logger.debug("Could not parse date value", extra={"value": repr(value)})
+    return None
 
 
 def _coerce_hours(value: Any) -> float | None:
@@ -159,6 +209,7 @@ def parse_time_spent(
     are reported through ``on_issue(code, message)`` when supplied.
     """
     result: dict[date, float] = {}
+    reported_ambiguous: set[str] = set()
 
     def report(code: str, message: str) -> None:
         logger.warning(message, extra={"code": code})
@@ -178,6 +229,15 @@ def parse_time_spent(
                 value = stripped
 
     def add(entry_date: Any, hours_value: Any) -> None:
+        if isinstance(entry_date, str) and is_ambiguous_date(entry_date):
+            token = entry_date.strip()
+            if token not in reported_ambiguous:
+                reported_ambiguous.add(token)
+                report(
+                    "AMBIGUOUS_DATE",
+                    f"Ambiguous date {entry_date!r} interpreted as "
+                    f"{'day-first' if day_first else 'month-first'}",
+                )
         day = coerce_date(entry_date, day_first)
         hours = _coerce_hours(hours_value)
         if day is None or hours is None:
@@ -191,8 +251,14 @@ def parse_time_spent(
         result[day] = round(result.get(day, 0.0) + hours, 4)
 
     if isinstance(value, Mapping):
-        for key, hours_value in value.items():
-            add(key, hours_value)
+        lower_keys = {str(key).strip().lower(): key for key in value}
+        if "date" in lower_keys:
+            # Canonical single-entry object: {"date": ..., "hours": ...}
+            hours_key = lower_keys.get("hours", lower_keys.get("value"))
+            add(value[lower_keys["date"]], value[hours_key] if hours_key is not None else None)
+        else:
+            for key, hours_value in value.items():
+                add(key, hours_value)
     elif isinstance(value, (list, tuple)):
         for item in value:
             if isinstance(item, Mapping):
@@ -217,17 +283,48 @@ def parse_time_spent(
 
 
 def parse_daily_columns(
-    row: Mapping[str, Any], day_first: bool = True
+    row: Mapping[str, Any],
+    day_first: bool = True,
+    on_issue: IssueCallback | None = None,
 ) -> dict[date, float]:
     """Treat date-named columns (e.g. ``2026-06-01``) as daily hour logs."""
     result: dict[date, float] = {}
+    reported_ambiguous: set[str] = set()
+
+    def report(code: str, message: str) -> None:
+        logger.warning(message, extra={"code": code})
+        if on_issue is not None:
+            on_issue(code, message)
+
     for header, value in row.items():
         candidate = re.sub(r"_", "-", normalize_header(header))
-        if _DATE_HEADER_RE.fullmatch(candidate):
-            day = coerce_date(candidate, day_first)
-            hours = _coerce_hours(value)
-            if day is not None and hours is not None and hours > 0:
-                result[day] = round(result.get(day, 0.0) + hours, 4)
+        if not _DATE_HEADER_RE.fullmatch(candidate):
+            continue
+        day = coerce_date(candidate, day_first)
+        if day is None:
+            continue
+        if is_ambiguous_date(candidate) and candidate not in reported_ambiguous:
+            reported_ambiguous.add(candidate)
+            report(
+                "AMBIGUOUS_DATE",
+                f"Ambiguous date {candidate!r} interpreted as "
+                f"{'day-first' if day_first else 'month-first'}",
+            )
+        if is_blank(value):
+            continue
+        hours = _coerce_hours(value)
+        if hours is None:
+            report(
+                "INVALID_TIME_ENTRY",
+                f"Skipping invalid daily hours in column {header!r}: {value!r}",
+            )
+            continue
+        if hours < 0:
+            report("NEGATIVE_HOURS", f"Negative hours clamped to zero on {day}")
+            hours = 0.0
+        if day in result:
+            report("MERGED_PARTIAL_DAY", f"Aggregated multiple partial-day entries on {day}")
+        result[day] = round(result.get(day, 0.0) + hours, 4)
     return dict(sorted(result.items()))
 
 
@@ -259,6 +356,7 @@ class ExcelRepository:
         schema = {canonical: str(mapping.get(canonical, "")) for canonical in COLUMN_ALIASES}
 
         frame = self._normalize_frame(raw_rows, mapping, quality)
+        source_rows: dict[tuple[str, str, str], int] = {}
         tasks: list[Task] = []
         total_records = len(frame)
         for index, record in enumerate(frame.to_dict("records"), start=1):
@@ -278,8 +376,12 @@ class ExcelRepository:
                 continue
             if task is not None:
                 tasks.append(task)
+                source_rows[self._task_key(task)] = int(record["row_number"])
 
+        # Trim to as_of BEFORE auditing date windows and missing log days so the
+        # quality report reflects the delivered snapshot, not the raw workbook.
         tasks = self._apply_filters(tasks, as_of)
+        self._audit_task_dates(tasks, quality, source_rows)
         metrics.record("rows_loaded", len(tasks))
         metrics.record("rows_skipped", quality.skipped_rows)
         metrics.record("quality_issues", len(quality.issues))
@@ -392,6 +494,7 @@ class ExcelRepository:
         record: Mapping[str, Any],
         message: str,
     ) -> None:
+        row_number = record.get("row_number")
         quality.add(
             DataQualityIssue(
                 code=code,
@@ -399,7 +502,7 @@ class ExcelRepository:
                 developer=str(record.get("developer") or "(unknown)"),
                 task=str(record.get("task") or "(unknown)"),
                 message=message,
-                source_row=int(record.get("row_number", 0)) or None,
+                source_row=int(row_number) if row_number is not None and not is_blank(row_number) else None,
             )
         )
 
@@ -429,7 +532,7 @@ class ExcelRepository:
             frame[mapping["developer"]],
             frame[mapping["task"]],
         ):
-            if not SprintStatus.is_known(raw_status):
+            if not is_blank(raw_status) and not SprintStatus.is_known(raw_status):
                 quality.add(
                     DataQualityIssue(
                         code="UNKNOWN_STATUS",
@@ -443,6 +546,7 @@ class ExcelRepository:
 
         # Dates: mixed Excel/string/datetime types unified through coerce_date.
         day_first = self.config.input.day_first
+        dev_col, task_col = mapping["developer"], mapping["task"]
         for field in _DATE_FIELDS:
             column = mapping.get(field)
             if column is None:
@@ -451,11 +555,13 @@ class ExcelRepository:
             frame[f"{field}_parsed"] = frame[column].map(
                 lambda value: coerce_date(value, day_first)
             )
-            for row_number, raw in zip(frame["row_number"], frame[column]):
+            for row_number, raw, dev_name, task_name in zip(
+                frame["row_number"], frame[column], frame[dev_col], frame[task_col]
+            ):
                 if is_ambiguous_date(raw):
                     self._issue(
                         quality, "AMBIGUOUS_DATE", "warning",
-                        {"row_number": row_number, "developer": "", "task": ""},
+                        {"row_number": row_number, "developer": dev_name, "task": task_name},
                         f"Ambiguous date {raw!r} interpreted as "
                         f"{'day-first' if day_first else 'month-first'}",
                     )
@@ -468,16 +574,72 @@ class ExcelRepository:
             else:
                 frame[field] = frame[column].map(_coerce_hours)
 
-        duplicate_keys = [mapping["developer"], mapping["task"]]
+        duplicate_keys = [dev_col, task_col]
         if "sprint" in mapping:
             duplicate_keys.append(mapping["sprint"])
-        frame["_duplicate"] = frame.duplicated(subset=duplicate_keys, keep="first")
+        key_frame = pd.DataFrame(
+            {
+                f"_dup_key_{index}": frame[column].map(self._normalize_dup_key)
+                for index, column in enumerate(duplicate_keys)
+            }
+        )
+        frame["_duplicate"] = key_frame.duplicated(keep="first")
         frame["row_number"] = pd.to_numeric(frame["row_number"], errors="coerce").astype("Int64")
         logger.debug(
             "Normalized ingestion frame",
             extra={"rows": len(frame), "columns": len(frame.columns), "dtypes": str(frame.dtypes.to_dict())},
         )
         return frame
+
+    @staticmethod
+    def _normalize_dup_key(value: Any) -> str:
+        return "" if is_blank(value) else str(value).strip().casefold()
+
+    @staticmethod
+    def _task_key(task: Task) -> tuple[str, str, str]:
+        return task.developer, task.task, task.sprint
+
+    def _audit_task_dates(
+        self,
+        tasks: Iterable[Task],
+        quality: DataQualityReport,
+        source_rows: Mapping[tuple[str, str, str], int],
+    ) -> None:
+        """Emit date/window/log-gap warnings on the final, filtered task set."""
+        for task in tasks:
+            record: dict[str, Any] = {
+                "developer": task.developer,
+                "task": task.task,
+                "row_number": source_rows.get(self._task_key(task)),
+            }
+            start, end = task.start_date, task.end_date
+            if start is None:
+                self._issue(quality, "MISSING_START_DATE", "warning", record, "No start date")
+            if end is None:
+                self._issue(quality, "MISSING_END_DATE", "warning", record, "No end date")
+
+            for day in task.time_spent:
+                if (start and day < start) or (end and day > end):
+                    self._issue(
+                        quality, "HOURS_OUTSIDE_WINDOW", "warning", record,
+                        f"Logged hours on {day} fall outside start/end dates",
+                    )
+
+            if start and end and start <= end:
+                span = (end - start).days + 1
+                limit = min(span, MAX_MISSING_LOG_SCAN_DAYS)
+                missing = [
+                    start + timedelta(days=offset)
+                    for offset in range(limit)
+                    if (start + timedelta(days=offset)) not in task.time_spent
+                ]
+                if missing:
+                    preview = ", ".join(day.isoformat() for day in missing[:5])
+                    suffix = " ..." if len(missing) > 5 or span > limit else ""
+                    self._issue(
+                        quality, "MISSING_LOG_DAYS", "warning", record,
+                        f"{len(missing)} day(s) without effort logs in {start}..{end}: {preview}{suffix}",
+                    )
 
     def _to_task(self, record: Mapping[str, Any], quality: DataQualityReport) -> Task | None:
         developer = str(record.get("developer") or "").strip()
@@ -491,36 +653,16 @@ class ExcelRepository:
         sprint = str(sprint_value).strip() if not is_blank(sprint_value) else "Unassigned"
         start = record.get("start_date_parsed")
         end = record.get("end_date_parsed")
-        if start is None:
-            self._issue(quality, "MISSING_START_DATE", "warning", record, "No start date")
-        if end is None:
-            self._issue(quality, "MISSING_END_DATE", "warning", record, "No end date")
 
         def report(code: str, message: str) -> None:
             self._issue(quality, code, "warning", record, message)
 
         day_first = self.config.input.day_first
         time_spent = parse_time_spent(record.get("time_spent"), report, day_first)
-        for day, hours in parse_daily_columns(record, day_first).items():
+        for day, hours in parse_daily_columns(record, day_first, report).items():
+            if day in time_spent:
+                report("MERGED_PARTIAL_DAY", f"Aggregated multiple partial-day entries on {day}")
             time_spent[day] = round(time_spent.get(day, 0.0) + hours, 4)
-
-        for day in time_spent:
-            if (start and day < start) or (end and day > end):
-                report("HOURS_OUTSIDE_WINDOW", f"Logged hours on {day} fall outside start/end dates")
-
-        if start and end and start <= end:
-            missing = [
-                start + timedelta(days=offset)
-                for offset in range((end - start).days + 1)
-                if (start + timedelta(days=offset)) not in time_spent
-            ]
-            if missing:
-                preview = ", ".join(day.isoformat() for day in missing[:5])
-                suffix = " ..." if len(missing) > 5 else ""
-                report(
-                    "MISSING_LOG_DAYS",
-                    f"{len(missing)} day(s) without effort logs in {start}..{end}: {preview}{suffix}",
-                )
 
         return Task(
             developer=developer,
@@ -538,7 +680,8 @@ class ExcelRepository:
 
     def _apply_filters(self, tasks: list[Task], as_of: date | None) -> list[Task]:
         filters = self.config.filters
-        end = as_of or filters.end_date
+        end_candidates = [candidate for candidate in (as_of, filters.end_date) if candidate is not None]
+        end = min(end_candidates) if end_candidates else None
         start = filters.start_date
         filtered = tasks
         if filters.sprint:

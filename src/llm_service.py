@@ -37,6 +37,10 @@ from src.models import (
 
 logger = logging.getLogger(__name__)
 
+# Bound the Settings "Test connection" probe so it cannot block for the full
+# configured request timeout (which defaults to tens of seconds).
+PING_TIMEOUT_SECONDS = 15
+
 SYSTEM_PROMPT = """You are a senior delivery manager writing a concise sprint report.
 Respond with ONLY a single JSON object, no markdown, no code fences, with keys:
 - "executive_summary": exactly two sentences describing the developer's sprint.
@@ -126,7 +130,8 @@ class LLMService:
     # -- public API ---------------------------------------------------------- #
     def ping(self) -> str:
         """Minimal provider call used by the Settings 'Test connection' action."""
-        content, _ = self._complete("Reply with OK")
+        timeout = min(self.config.timeout, PING_TIMEOUT_SECONDS)
+        content, _ = self._complete("Reply with OK", timeout=timeout)
         return content
 
     def generate(self, developer: str, tasks: list[Task], rollup: DeveloperRollup) -> LLMResult:
@@ -287,6 +292,10 @@ class LLMService:
         payload = json.dumps(
             {
                 "model": self.litellm_model,
+                "provider": self.config.provider,
+                "base_url": self.config.base_url,
+                "api_version": self.config.api_version,
+                "api_key_env": self.config.api_key_env,
                 "temperature": self.config.temperature,
                 "top_p": self.config.top_p,
                 "max_tokens": self.config.max_tokens,
@@ -331,7 +340,37 @@ class LLMService:
             task_lines="\n".join(lines) or "(no tasks)",
         )
 
-    def _complete(self, prompt: str) -> tuple[str, TokenUsage]:
+    @staticmethod
+    def _is_structured_format_error(exc: Exception) -> bool:
+        """Identify providers rejecting structured output / ``response_format``."""
+        name = type(exc).__name__.lower()
+        message = str(exc).lower()
+        if "unsupportedparam" in name or "unsupportedparameter" in name:
+            return True
+        format_markers = (
+            "response_format",
+            "json_schema",
+            "json_object",
+            "structured",
+            "schema",
+        )
+        if any(marker in message for marker in format_markers):
+            return True
+        unsupported_markers = ("not supported", "unsupported", "does not support")
+        parameter_markers = (
+            "parameter",
+            "params",
+            "argument",
+            "format",
+            "json",
+            "mode",
+            "output",
+        )
+        return any(marker in message for marker in unsupported_markers) and any(
+            marker in message for marker in parameter_markers
+        )
+
+    def _complete(self, prompt: str, *, timeout: int | None = None) -> tuple[str, TokenUsage]:
         try:
             import litellm  # lazy import keeps unit tests dependency-free
         except ImportError as exc:  # pragma: no cover - depends on environment
@@ -346,7 +385,7 @@ class LLMService:
             "temperature": self.config.temperature,
             "top_p": self.config.top_p,
             "max_tokens": self.config.max_tokens,
-            "timeout": self.config.timeout,
+            "timeout": self.config.timeout if timeout is None else timeout,
         }
         if self.config.seed is not None:
             kwargs["seed"] = self.config.seed
@@ -367,8 +406,15 @@ class LLMService:
         )
         try:
             response = retryer(litellm.completion, **kwargs, **self.response_format_kwargs)
-        except Exception as exc:  # provider may not support structured mode
-            logger.debug("Structured response format rejected; retrying prompt-only", extra={"error": str(exc)})
+        except Exception as exc:
+            # Only retry prompt-only when structured output was rejected; auth,
+            # network and timeout failures must propagate without extra calls.
+            if not self.response_format_kwargs or not self._is_structured_format_error(exc):
+                raise
+            logger.debug(
+                "Structured response format rejected; retrying prompt-only",
+                extra={"error": str(exc)},
+            )
             response = retryer(litellm.completion, **kwargs)
 
         content = response.choices[0].message.content

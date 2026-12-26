@@ -176,6 +176,13 @@ class LoggingConfig(BaseModel):
         return level
 
 
+class RetentionConfig(BaseModel):
+    """Workspace retention policy for the web API."""
+
+    max_reports: int = Field(default=50, ge=1)
+    ttl_days: int = Field(default=7, ge=1)
+
+
 class AppConfig(BaseModel):
     """Root configuration object, validated on load."""
 
@@ -187,6 +194,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     quality: QualityConfig = Field(default_factory=QualityConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    retention: RetentionConfig = Field(default_factory=RetentionConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 
     @classmethod
@@ -208,17 +216,25 @@ class AppConfig(BaseModel):
         with config_path.open("r", encoding="utf-8") as handle:
             raw = yaml.safe_load(handle) or {}
 
-        if profile:
-            overlay_path = config_path.with_name(f"config.{profile}.yaml")
+        raw = _interpolate_env(raw)
+        env_profile = None
+        for env_key, env_value in os.environ.items():
+            if env_key == f"{_OVERRIDE_PREFIX}RUNTIME__PROFILE":
+                try:
+                    env_profile = yaml.safe_load(env_value)
+                except yaml.YAMLError:
+                    env_profile = env_value
+        effective_profile = profile or env_profile or (raw.get("runtime") or {}).get("profile")
+        if effective_profile:
+            overlay_path = config_path.with_name(f"config.{effective_profile}.yaml")
             if overlay_path.is_file():
                 with overlay_path.open("r", encoding="utf-8") as handle:
                     raw = _deep_merge(raw, yaml.safe_load(handle) or {})
-                logger.info("Applied config profile", extra={"profile": profile})
+                logger.info("Applied config profile", extra={"profile": effective_profile})
             else:
                 logger.warning("Config profile file not found", extra={"path": str(overlay_path)})
-            raw.setdefault("runtime", {})["profile"] = profile
+            raw.setdefault("runtime", {})["profile"] = effective_profile
 
-        raw = _interpolate_env(raw)
         _apply_env_overrides(raw)
         if overrides:
             raw = _deep_merge(raw, overrides)

@@ -27,7 +27,13 @@ from src import __version__
 from src.excel_repository import ExcelRepository
 from src.llm_service import LLMService
 from src.logging_config import reset_run_id, set_run_id, setup_logging
-from src.models import AppConfig, DataQualityReport, ExecutiveSummary, evaluate_quality_gate
+from src.models import (
+    AppConfig,
+    DataQualityReport,
+    ExecutiveSummary,
+    LoggingConfig,
+    evaluate_quality_gate,
+)
 from src.ppt_service import PPTService
 from src.settings_service import Settings, SettingsError
 
@@ -101,15 +107,27 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
     return overrides
 
 
-def _lock_owner(lock_path: Path) -> int | None:
-    """Read the PID stored in a lock file; ``None`` means unusable/stale."""
+def _process_start_time(pid: int) -> str | None:
+    """Linux start tick for PID-reuse detection; ``None`` on other platforms."""
     try:
-        return int(lock_path.read_text(encoding="ascii").strip())
-    except (OSError, ValueError):
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
         return None
 
 
-def _pid_alive(pid: int) -> bool:
+def _lock_owner(lock_path: Path) -> tuple[int | None, str | None, int | None, int | None]:
+    """Read PID/start-tick/stat identity of a lock file."""
+    try:
+        stat = lock_path.stat()
+        token = lock_path.read_text(encoding="ascii").strip()
+        pid_str, _, start = token.partition(":")
+        return int(pid_str), start or None, stat.st_ino, stat.st_mtime_ns
+    except (OSError, ValueError):
+        return None, None, None, None
+
+
+def _pid_alive(pid: int, start: str | None = None) -> bool:
     if pid <= 0:
         return False
     try:
@@ -118,31 +136,42 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True  # process exists but belongs to another user
+    if start and (current := _process_start_time(pid)) is not None:
+        return current == start
     return True
 
 
 @contextmanager
 def output_lock(path: Path) -> Iterator[Path]:
-    """Exclusive lock with stale-lock recovery after a crashed run."""
+    """Exclusive lock with race-safe stale-lock recovery after a crashed run."""
     lock_path = path.with_name(path.name + ".lock")
     descriptor: int | None = None
-    for attempt in range(2):
+    for _attempt in range(2):
         try:
             descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
         except FileExistsError:
-            owner = _lock_owner(lock_path)
-            if owner is not None and _pid_alive(owner):
+            owner, start, ino, mtime_ns = _lock_owner(lock_path)
+            if owner is not None and _pid_alive(owner, start):
                 raise OutputLocked(f"Another run owns lock: {lock_path} (PID {owner})")
             logger.warning(
                 "Removing stale lock", extra={"lock": str(lock_path), "owner_pid": owner}
             )
-            lock_path.unlink(missing_ok=True)
+            # Recheck identity before unlinking so we never delete a live lock
+            # created by another process between our read and unlink.
+            try:
+                if _lock_owner(lock_path)[2:] != (ino, mtime_ns):
+                    continue
+                lock_path.unlink()
+            except FileNotFoundError:
+                continue
     if descriptor is None:
         raise OutputLocked(f"Could not acquire lock after retry: {lock_path}")
 
     try:
-        os.write(descriptor, str(os.getpid()).encode("ascii"))
+        pid = os.getpid()
+        start = _process_start_time(pid)
+        os.write(descriptor, f"{pid}:{start or ''}".encode("ascii"))
         yield lock_path
     finally:
         os.close(descriptor)
@@ -160,6 +189,17 @@ def _generated_at(config: AppConfig) -> datetime:
     return datetime.now(zone)
 
 
+def _early_logging(path: Path) -> LoggingConfig:
+    """Best-effort logging config so config-load warnings are formatted properly."""
+    try:
+        import yaml
+
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return LoggingConfig.model_validate(raw.get("logging") or {})
+    except (OSError, ValueError):
+        return LoggingConfig()
+
+
 def run_export(args: argparse.Namespace) -> int:
     """Java-compatible headless export: --export <input.xlsx> [output.pptx]."""
     if not args.export_args:
@@ -175,12 +215,23 @@ def run_export(args: argparse.Namespace) -> int:
             if len(args.export_args) > 1
             else None
         )
-        settings = Settings.load()
-        config = AppConfig.from_yaml(DEFAULT_CONFIG)
-        settings.apply_to(config, output_path)
-        config.input.excel_path = input_path
+        setup_logging(_early_logging(DEFAULT_CONFIG))
+        overrides = _build_overrides(args)
+        overrides.setdefault("input", {})["excel_path"] = input_path
+        out_overrides = overrides.setdefault("output", {})
+        if output_path:
+            out_overrides["pptx_path"] = output_path
+            out_overrides["overwrite"] = True
         if args.template:
-            config.output.pptx_template_path = Path(args.template).expanduser().resolve()
+            out_overrides["pptx_template_path"] = Path(args.template).expanduser().resolve()
+
+        config = AppConfig.from_yaml(DEFAULT_CONFIG, profile=args.profile, overrides=overrides)
+        settings = Settings.load()
+        settings.apply_to(config, output_path)
+        # CLI arguments take precedence over persisted settings.
+        config.input.excel_path = input_path
+        if out_overrides.get("pptx_template_path"):
+            config.output.pptx_template_path = out_overrides["pptx_template_path"]
         if args.no_llm:
             config.llm.enabled = False
         config.validate_logical()
@@ -194,42 +245,49 @@ def run_export(args: argparse.Namespace) -> int:
             except SettingsError as exc:
                 logger.warning("LLM model auto-detection failed", extra={"error": str(exc)})
 
-        setup_logging(config.logging)
-        token = set_run_id(uuid.uuid4().hex[:10])
+        run_id = uuid.uuid4().hex[:10]
+        token = set_run_id(run_id)
         try:
-            logger.info(
-                "Headless export",
-                extra={"input": str(input_path), "output": str(config.output.pptx_path)},
-            )
-            ingestion = ExcelRepository(config).load()
-            tasks = list(ingestion.tasks)
-            if not tasks:
-                logger.error("No tasks found in workbook")
-                return 1
-            executive = ExecutiveSummary.from_tasks(
-                tasks,
-                "All Sprints",
-                quality=ingestion.quality,
-                generated_at=_generated_at(config),
-            )
-            llm_service = LLMService(config.llm)
-            items = [
-                (rollup.developer, [t for t in tasks if t.developer == rollup.developer], rollup)
-                for rollup in executive.developers
-            ]
-            insights = llm_service.generate_many(items)
-            deck = PPTService(config).build(
-                tasks=tasks,
-                executive=executive,
-                insights=insights,
-                quality=ingestion.quality,
-                output_path=config.output.pptx_path,
-                run_id=uuid.uuid4().hex[:10],
-                template_path=config.output.pptx_template_path,
-                sprint_summaries=ExecutiveSummary.from_sprints(
-                    tasks, quality=ingestion.quality, generated_at=executive.generated_at
-                ),
-            )
+            with output_lock(config.output.pptx_path):
+                logger.info(
+                    "Headless export",
+                    extra={"input": str(input_path), "output": str(config.output.pptx_path)},
+                )
+                ingestion = ExcelRepository(config).load()
+                tasks = list(ingestion.tasks)
+                if not tasks:
+                    logger.error("No tasks found in workbook")
+                    return 1
+                executive = ExecutiveSummary.from_tasks(
+                    tasks,
+                    config.filters.sprint or "All Sprints",
+                    quality=ingestion.quality,
+                    generated_at=_generated_at(config),
+                )
+                llm_service = LLMService(config.llm)
+                items = [
+                    (rollup.developer, [t for t in tasks if t.developer == rollup.developer], rollup)
+                    for rollup in executive.developers
+                ]
+                insights = llm_service.generate_many(items)
+                deck = PPTService(config).build(
+                    tasks=tasks,
+                    executive=executive,
+                    insights=insights,
+                    quality=ingestion.quality,
+                    output_path=config.output.pptx_path,
+                    run_id=run_id,
+                    template_path=config.output.pptx_template_path,
+                    sprint_summaries=ExecutiveSummary.from_sprints(
+                        tasks, quality=ingestion.quality, generated_at=executive.generated_at
+                    ),
+                )
+                if args.json:
+                    _emit_json({
+                        "status": "generated", "run_id": run_id,
+                        "output": str(deck), "tasks": len(tasks),
+                        "developers": len(executive.developers),
+                    })
             logger.info(
                 "Headless export complete",
                 extra={"deck": str(deck), "tasks": len(tasks), "developers": len(executive.developers)},
@@ -237,6 +295,9 @@ def run_export(args: argparse.Namespace) -> int:
             return 0
         finally:
             reset_run_id(token)
+    except OutputLocked as exc:
+        print(f"Output locked: {exc}", file=sys.stderr)
+        return 3
     except Exception as exc:
         print(f"Export failed: {exc}", file=sys.stderr)
         logger.exception("Headless export failed", extra={"error": str(exc)})
@@ -249,6 +310,7 @@ def run(args: argparse.Namespace) -> int:
     if not args.config:
         print("--config is required unless --export is used", file=sys.stderr)
         return 2
+    setup_logging(_early_logging(Path(args.config)))
     overrides = _build_overrides(args)
     config = AppConfig.from_yaml(args.config, profile=args.profile, overrides=overrides)
     setup_logging(config.logging)
@@ -264,65 +326,67 @@ def run(args: argparse.Namespace) -> int:
             config.filters.end_date = config.runtime.as_of
         config.validate_logical()
 
-        logger.info(
-            "Starting sprint report generation",
-            extra={"dry_run": args.dry_run, "as_of": str(config.runtime.as_of), "run_id": run_id},
-        )
-        ingestion = ExcelRepository(config).load(as_of=config.runtime.as_of)
-        tasks = list(ingestion.tasks)
-        if not tasks:
-            logger.error("No tasks found; nothing to report")
-            return 2
-
-        executive = ExecutiveSummary.from_tasks(
-            tasks,
-            config.filters.sprint or "All Sprints",
-            quality=ingestion.quality,
-            generated_at=_generated_at(config),
-        )
-        logger.info(
-            "Aggregated tasks",
-            extra={
-                "total": executive.total_tasks,
-                "done": executive.done_tasks,
-                "blocked": executive.blocked_tasks,
-                "developers": len(executive.developers),
-                "issues": len(ingestion.quality.issues),
-            },
-        )
-
-        violations = evaluate_quality_gate(ingestion.quality, config.quality)
-        gate = {
-            "passed": not violations,
-            "violations": violations,
-            "ignored": bool(violations and args.ignore_quality_gate),
-        }
-        if violations:
-            log = logger.warning if args.ignore_quality_gate else logger.error
-            log(
-                "Data-quality gate reported violations",
-                extra={"violations": violations, "ignored": gate["ignored"]},
+        # Hold the output lock across ingestion, LLM calls and deck writing so
+        # concurrent runs fail fast instead of duplicating the entire pipeline.
+        with output_lock(config.output.pptx_path):
+            logger.info(
+                "Starting sprint report generation",
+                extra={"dry_run": args.dry_run, "as_of": str(config.runtime.as_of), "run_id": run_id},
             )
-        else:
-            logger.debug("Data-quality gate passed")
+            ingestion = ExcelRepository(config).load(as_of=config.runtime.as_of)
+            tasks = list(ingestion.tasks)
+            if not tasks:
+                logger.error("No tasks found; nothing to report")
+                return 2
 
-        if args.dry_run:
-            if args.json:
-                _emit_json(
-                    _summary_payload(config, executive, ingestion.quality, run_id, {}, gate)
+            executive = ExecutiveSummary.from_tasks(
+                tasks,
+                config.filters.sprint or "All Sprints",
+                quality=ingestion.quality,
+                generated_at=_generated_at(config),
+            )
+            logger.info(
+                "Aggregated tasks",
+                extra={
+                    "total": executive.total_tasks,
+                    "done": executive.done_tasks,
+                    "blocked": executive.blocked_tasks,
+                    "developers": len(executive.developers),
+                    "issues": len(ingestion.quality.issues),
+                },
+            )
+
+            violations = evaluate_quality_gate(ingestion.quality, config.quality)
+            gate = {
+                "passed": not violations,
+                "violations": violations,
+                "ignored": bool(violations and args.ignore_quality_gate),
+            }
+            if violations:
+                log = logger.warning if args.ignore_quality_gate else logger.error
+                log(
+                    "Data-quality gate reported violations",
+                    extra={"violations": violations, "ignored": gate["ignored"]},
                 )
             else:
-                _print_dry_run(executive, ingestion.quality, violations)
-            return 4 if violations and not args.ignore_quality_gate else 0
+                logger.debug("Data-quality gate passed")
 
-        if violations and not args.ignore_quality_gate:
-            if args.json:
-                _emit_json(
-                    _summary_payload(config, executive, ingestion.quality, run_id, {}, gate)
-                )
-            return 4
+            if args.dry_run:
+                if args.json:
+                    _emit_json(
+                        _summary_payload(config, executive, ingestion.quality, run_id, {}, gate)
+                    )
+                else:
+                    _print_dry_run(executive, ingestion.quality, violations)
+                return 4 if violations and not args.ignore_quality_gate else 0
 
-        with output_lock(config.output.pptx_path):
+            if violations and not args.ignore_quality_gate:
+                if args.json:
+                    _emit_json(
+                        _summary_payload(config, executive, ingestion.quality, run_id, {}, gate)
+                    )
+                return 4
+
             llm_service = LLMService(config.llm)
             items = [
                 (rollup.developer, [t for t in tasks if t.developer == rollup.developer], rollup)
@@ -349,6 +413,15 @@ def run(args: argparse.Namespace) -> int:
             _emit_json(payload)
         logger.info("Sprint report complete", extra={"output": str(deck), "run_id": run_id})
         return 0
+    except (OutputLocked, FileNotFoundError, ValueError, PermissionError, FileExistsError):
+        raise
+    except Exception as exc:
+        logger.exception("Sprint report generation failed", extra={"error": str(exc)})
+        if args.json:
+            _emit_json({"status": "failed", "run_id": run_id, "error": str(exc)})
+        else:
+            print(f"Report failed: {exc}", file=sys.stderr)
+        return 1
     finally:
         reset_run_id(token)
 
@@ -439,6 +512,7 @@ def _summary_payload(
         "llm_usage": {
             "prompt_tokens": total_prompt,
             "completion_tokens": total_completion,
+            "total_tokens": total_prompt + total_completion,
             "cached_results": sum(1 for r in insights.values() if r.cached),
         },
         "quality_gate": gate or {"passed": True, "violations": [], "ignored": False},

@@ -12,6 +12,7 @@ import logging
 import os
 import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
@@ -22,12 +23,14 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.oxml.ns import qn
 from pptx.slide import Slide, SlideLayout
 from pptx.table import _Cell
 from pptx.util import Inches, Pt
 
 from src.models import (
     AppConfig,
+    DataQualityIssue,
     DataQualityReport,
     DeveloperRollup,
     ExecutiveSummary,
@@ -63,11 +66,11 @@ class PPTService:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
-        self._slide_no = 0
         self._primary = NAVY
         self._accent = BLUE
         self._font_name: str | None = None
         self._stamp = ""
+        self._tasks: list[Task] = []
 
     # -- public API ---------------------------------------------------------- #
     def build(
@@ -83,16 +86,19 @@ class PPTService:
     ) -> Path:
         prs = self._load_presentation(template_path)
         self._read_theme(prs)
-        self._slide_no = 0
         self._stamp = self._format_timestamp(executive.generated_at)
         self._rollups = {r.developer: r for r in executive.developers}
         self._quality = quality
+        self._tasks = tasks
 
         if self._has_marker_template(prs):
-            return self._export_markers(prs, tasks, executive, insights, output_path, run_id)
+            return self._export_markers(
+                prs, tasks, executive, insights, output_path, run_id, sprint_summaries
+            )
 
         for summary in sprint_summaries or [executive]:
-            self._add_executive_slide(prs, summary)
+            sprint_tasks = [t for t in tasks if t.sprint == summary.sprint]
+            self._add_executive_slide(prs, summary, sprint_tasks)
 
         by_developer: dict[str, list[Task]] = {}
         for task in tasks:
@@ -206,7 +212,22 @@ class PPTService:
         return True
 
     @staticmethod
-    def _replace_tokens(slide: Slide, tokens: dict[str, str]) -> None:
+    def _apply_tokens(frame: Any, apply: Callable[[str], str]) -> None:
+        """Replace tokens across whole paragraphs, even when split over multiple runs."""
+        for paragraph in frame.paragraphs:
+            runs = paragraph.runs
+            if not runs:
+                continue
+            original = "".join(run.text for run in runs)
+            updated = apply(original)
+            if updated == original:
+                continue
+            runs[0].text = updated  # preserves first-run formatting
+            for run in runs[1:]:
+                run.text = ""
+
+    @classmethod
+    def _replace_tokens(cls, slide: Slide, tokens: dict[str, str]) -> None:
         def apply(text: str) -> str:
             for token, value in tokens.items():
                 text = text.replace(token, value)
@@ -214,27 +235,48 @@ class PPTService:
 
         for shape in slide.shapes:
             if getattr(shape, "has_text_frame", False):
-                for paragraph in shape.text_frame.paragraphs:
-                    for run in paragraph.runs:
-                        updated = apply(run.text)
-                        if updated != run.text:
-                            run.text = updated
+                cls._apply_tokens(shape.text_frame, apply)
             if getattr(shape, "has_table", False):
                 for row in shape.table.rows:
                     for cell in row.cells:
-                        for paragraph in cell.text_frame.paragraphs:
-                            for run in paragraph.runs:
-                                updated = apply(run.text)
-                                if updated != run.text:
-                                    run.text = updated
+                        cls._apply_tokens(cell.text_frame, apply)
 
     @staticmethod
     def _clone_slide(prs: Presentation, source: Slide) -> Slide:
         destination = prs.slides.add_slide(source.slide_layout)
         for shape in list(destination.shapes):
             destination.shapes._spTree.remove(shape._element)
+
+        # Copy slide relationships (images, hyperlinks, charts, ...) so the
+        # copied XML references resolve in the destination slide. Remap rIds if
+        # the destination already uses one of the source's relationship IDs.
+        source_rels = source.part.rels
+        dest_rels = destination.part.rels
+        rel_map: dict[str, str] = {}
+
+        def rel_key(rId: str) -> int:
+            return int(rId[3:]) if rId.startswith("rId") and rId[3:].isdigit() else 0
+
+        for rId in sorted(source_rels.keys(), key=rel_key):
+            rel = source_rels[rId]
+            if rel.reltype in (RT.NOTES_SLIDE, RT.SLIDE_LAYOUT):
+                continue
+            if rel.is_external:
+                new_rId = dest_rels.get_or_add_ext_rel(rel.reltype, rel.target_ref)
+            else:
+                new_rId = dest_rels.get_or_add(rel.reltype, rel.target_part)
+            rel_map[rId] = new_rId
+
+        rel_attrs = (qn("r:embed"), qn("r:link"), qn("r:id"))
         for shape in source.shapes:
-            destination.shapes._spTree.append(deepcopy(shape._element))
+            element = deepcopy(shape._element)
+            if rel_map:
+                for node in element.iter():
+                    for attr in rel_attrs:
+                        old_rId = node.get(attr)
+                        if old_rId in rel_map and rel_map[old_rId] != old_rId:
+                            node.set(attr, rel_map[old_rId])
+            destination.shapes._spTree.append(element)
         return destination
 
     @staticmethod
@@ -254,24 +296,103 @@ class PPTService:
         return None
 
     def _fill_template_table(self, table: Any, tasks: list[Task]) -> None:
+        tbl = table._tbl
+        tr_lst = tbl.tr_lst
+        if not tr_lst:
+            return
+        # Retain the header row, use a data row (or the header) as a formatting
+        # template, and clear any pre-populated template data rows.
+        template_tr = deepcopy(tr_lst[1] if len(tr_lst) > 1 else tr_lst[0])
+        for tr in list(tr_lst[1:]):
+            tbl.remove(tr)
+
+        col_count = len(table.columns)
+
+        def append_row(values: list[str]) -> None:
+            new_tr = deepcopy(template_tr)
+            for tc in list(new_tr.tc_lst[col_count:]):
+                new_tr.remove(tc)
+            while len(new_tr.tc_lst) < col_count:
+                new_tr.add_tc()
+            tbl.append(new_tr)
+            row_index = len(tbl.tr_lst) - 1
+            for index in range(col_count):
+                cell = table.cell(row_index, index)
+                cell.text = values[index] if index < len(values) else "-"
+                for paragraph in cell.text_frame.paragraphs:
+                    for run in paragraph.runs:
+                        run.font.size = Pt(9)
+
         for task in tasks[:MAX_TEMPLATE_TABLE_ROWS]:
-            values = [
+            append_row([
                 task.task,
                 task.sprint,
                 task.status.value,
                 task.start_date.isoformat() if task.start_date else "-",
                 task.end_date.isoformat() if task.end_date else "-",
                 f"{task.total_hours:.1f}",
-            ]
-            row = table.add_row()
-            for index, value in enumerate(values[: len(table.columns)]):
-                row.cells[index].text = value
-                for paragraph in row.cells[index].text_frame.paragraphs:
-                    for run in paragraph.runs:
-                        run.font.size = Pt(9)
+                task.developer,
+                f"{task.estimate_hours:g}" if task.estimate_hours is not None else "-",
+                f"{task.story_points:g}" if task.story_points is not None else "-",
+                f"{task.remaining_effort:g}" if task.remaining_effort is not None else "-",
+            ])
         if len(tasks) > MAX_TEMPLATE_TABLE_ROWS:
-            extra = table.add_row()
-            extra.cells[0].text = f"... {len(tasks) - MAX_TEMPLATE_TABLE_ROWS} more task(s)"
+            extra = [f"... {len(tasks) - MAX_TEMPLATE_TABLE_ROWS} more task(s)"] + ["-"] * (
+                col_count - 1
+            )
+            append_row(extra)
+
+    @staticmethod
+    def _executive_marker_text(summary: ExecutiveSummary) -> str:
+        return (
+            f"Sprint {summary.sprint}: {summary.total_tasks} task(s), "
+            f"{summary.done_tasks} done ({summary.completion_rate:.0%}), "
+            f"{summary.blocked_tasks} blocked, {summary.total_hours:.1f}h logged."
+        )
+
+    def _emit_marker_developer_slides(
+        self,
+        prs: Presentation,
+        summary_slide: Slide,
+        tasks: list[Task],
+        insights: dict[str, LLMResult],
+        sprint: str | None = None,
+    ) -> None:
+        by_developer: dict[str, list[Task]] = {}
+        for task in tasks:
+            by_developer.setdefault(task.developer, []).append(task)
+
+        for developer in sorted(by_developer):
+            try:
+                clone = self._clone_slide(prs, summary_slide)
+                result = insights.get(developer)
+                dev_tasks = by_developer[developer]
+                rollup = (
+                    DeveloperRollup.from_tasks(developer, dev_tasks)
+                    if sprint is not None
+                    else self._rollups.get(developer, _empty_rollup(developer))
+                )
+                narrative = (
+                    result.insights.executive_summary if result
+                    else LLMInsights.fallback(developer, rollup).executive_summary
+                )
+                self._replace_tokens(
+                    clone,
+                    {
+                        "{{developer}}": developer,
+                        "{{summary}}": narrative,
+                        "{{sprint}}": sprint or "",
+                        "{{title}}": f"{developer} — {sprint} Report" if sprint else f"{developer} Report",
+                    },
+                )
+                table = self._find_table(clone)
+                if table is not None:
+                    self._fill_template_table(table, dev_tasks)
+            except Exception as exc:
+                logger.exception(
+                    "Marker template slide failed; skipping",
+                    extra={"developer": developer, "error": str(exc)},
+                )
 
     def _export_markers(
         self,
@@ -281,49 +402,47 @@ class PPTService:
         insights: dict[str, LLMResult],
         output_path: Path,
         run_id: str,
+        sprint_summaries: list[ExecutiveSummary] | None = None,
     ) -> Path:
         title_slide, summary_slide, chart_slide = self._marker_slides(prs)
         assert summary_slide is not None  # guaranteed by _has_marker_template
+        summaries = sprint_summaries or [executive]
+        multiple = len(summaries) > 1
+
+        # Clone all title sections before mutating the original title slide.
+        title_slides: list[Slide] = []
         if title_slide is not None:
+            title_slides = [title_slide] + [
+                self._clone_slide(prs, title_slide) for _ in range(len(summaries) - 1)
+            ]
+        for slide, summary in zip(title_slides, summaries):
             self._replace_tokens(
-                title_slide,
+                slide,
                 {
-                    "{{title}}": "Developer Task Report",
-                    "{{date}}": executive.generated_at.date().isoformat(),
+                    "{{title}}": (
+                        f"Developer Task Report — {summary.sprint}" if multiple
+                        else "Developer Task Report"
+                    ),
+                    "{{date}}": summary.generated_at.date().isoformat(),
+                    "{{sprint}}": summary.sprint,
+                    "{{summary}}": self._executive_marker_text(summary),
                 },
             )
 
-        by_developer: dict[str, list[Task]] = {}
-        for task in tasks:
-            by_developer.setdefault(task.developer, []).append(task)
-
-        for developer in sorted(by_developer):
-            try:
-                clone = self._clone_slide(prs, summary_slide)
-                result = insights.get(developer)
-                narrative = (
-                    result.insights.executive_summary if result
-                    else LLMInsights.fallback(
-                        developer,
-                        self._rollups.get(developer, _empty_rollup(developer)),
-                    ).executive_summary
+        if multiple:
+            for summary in summaries:
+                sprint_tasks = [t for t in tasks if t.sprint == summary.sprint]
+                self._emit_marker_developer_slides(
+                    prs, summary_slide, sprint_tasks, insights, sprint=summary.sprint
                 )
-                self._replace_tokens(
-                    clone, {"{{developer}}": developer, "{{summary}}": narrative}
-                )
-                table = self._find_table(clone)
-                if table is not None:
-                    self._fill_template_table(table, by_developer[developer])
-            except Exception as exc:
-                logger.exception(
-                    "Marker template slide failed; skipping",
-                    extra={"developer": developer, "error": str(exc)},
-                )
+        else:
+            self._emit_marker_developer_slides(prs, summary_slide, tasks, insights)
 
         for slide in (summary_slide, chart_slide):
             if slide is not None:
                 self._remove_slide(prs, slide)
 
+        self._add_footers(prs, run_id)
         self._set_properties(prs, executive, run_id)
         return self._save(prs, output_path, run_id)
 
@@ -364,9 +483,9 @@ class PPTService:
         return prs.slide_layouts[0]
 
     def _new_slide(self, prs: Presentation) -> Slide:
-        slide = prs.slides.add_slide(self._pick_layout(prs, ("Title Only", "Blank", "Title and Content")))
-        self._slide_no += 1
-        return slide
+        return prs.slides.add_slide(
+            self._pick_layout(prs, ("Title Only", "Blank", "Title and Content"))
+        )
 
     def _add_title(self, prs: Presentation, slide: Slide, text: str) -> None:
         """Write into the template placeholder, retaining its run formatting."""
@@ -381,6 +500,8 @@ class PPTService:
                         run.text = ""
                 else:
                     paragraph.text = text
+                for extra in frame.paragraphs[1:]:
+                    frame._txBody.remove(extra._p)
                 return
         except (AttributeError, IndexError):
             pass
@@ -448,22 +569,58 @@ class PPTService:
         return shape
 
     # -- slides -------------------------------------------------------------- #
-    def _add_executive_slide(self, prs: Presentation, summary: ExecutiveSummary) -> None:
-        slide = self._new_slide(prs)
-        self._add_title(prs, slide, f"Team Executive Summary — {summary.sprint}")
+    @staticmethod
+    def _source_rows_of(tasks: list[Task]) -> set[int]:
+        return {
+            int(value) for task in tasks
+            if (value := getattr(task, "source_row", None)) is not None
+        }
 
-        usable_w, _ = self._slide_size(prs)
-        kpis = (
-            f"Tasks: {summary.total_tasks}    |    Completed: {summary.done_tasks} "
-            f"({summary.completion_rate:.0%})    |    Blocked: {summary.blocked_tasks}\n"
-            f"Logged: {summary.total_hours:.1f}h    |    Estimated: {summary.total_estimate_hours:.1f}h"
-            f"    |    Remaining: {summary.total_remaining_hours:.1f}h"
-            f"    |    Velocity: {summary.average_velocity:.2f} h/day"
+    def _quality_issue_matches(
+        self,
+        issue: DataQualityIssue,
+        keys: set[tuple[str, str]],
+        developers: set[str],
+        source_rows: set[int],
+    ) -> bool:
+        return (
+            (issue.developer, issue.task) in keys
+            or (issue.source_row is not None and issue.source_row in source_rows)
+            or (issue.developer in developers and issue.task in ("", "(unknown)"))
         )
-        self._textbox(slide, 0.4, 1.0, usable_w, 0.8, kpis, size=12, bold=True, color=self._accent)
 
+    def _quality_counts_for_tasks(self, tasks: list[Task]) -> dict[str, int]:
+        """Count issues attributable to *tasks*, falling back to global counts."""
+        global_counts = self._quality.counts_by_code()
+        issues = self._quality.issues
+        if not tasks or not issues:
+            return global_counts
+
+        all_tasks = self._tasks or tasks
+        all_keys = {(t.developer, t.task) for t in all_tasks}
+        all_devs = {t.developer for t in all_tasks}
+        all_rows = self._source_rows_of(all_tasks)
+        if not any(self._quality_issue_matches(i, all_keys, all_devs, all_rows) for i in issues):
+            # Issues cannot be tied to any task (e.g. skipped-row issues).
+            return global_counts
+
+        keys = {(t.developer, t.task) for t in tasks}
+        developers = {t.developer for t in tasks}
+        rows = self._source_rows_of(tasks)
+        counts: dict[str, int] = {}
+        for issue in issues:
+            if self._quality_issue_matches(issue, keys, developers, rows):
+                counts[issue.code] = counts.get(issue.code, 0) + 1
+        return dict(sorted(counts.items()))
+
+    def _add_executive_slide(
+        self, prs: Presentation, summary: ExecutiveSummary, tasks: list[Task] | None = None
+    ) -> None:
+        usable_w, _ = self._slide_size(prs)
+        slide_h = prs.slide_height / 914400
+        max_table_h = max(1.2, slide_h - 0.45 - 0.15 - 0.5 - 0.1 - 1.9)
         headers = ["Developer", "Tasks", "Done", "Blocked", "Completion", "Hours", "Est.", "Rem."]
-        rows = [
+        all_rows = [
             [
                 r.developer, str(r.total_tasks), str(r.done_tasks), str(r.blocked_tasks),
                 f"{r.completion_rate:.0%}", f"{r.total_hours:.1f}",
@@ -471,16 +628,38 @@ class PPTService:
             ]
             for r in summary.developers
         ] or [["(no data)", "0", "0", "0", "0%", "0.0", "0.0", "0.0"]]
-        table_height = min(3.0, max(1.2, 0.3 * (len(rows) + 1)))
-        self._add_table(slide, headers, rows, 0.4, 1.9, usable_w, table_height)
-
-        quality_counts = self._quality.counts_by_code()
+        chunks = [
+            all_rows[i : i + MAX_ROWS_PER_SLIDE]
+            for i in range(0, len(all_rows), MAX_ROWS_PER_SLIDE)
+        ]
+        quality_counts = self._quality_counts_for_tasks(tasks or [])
         quality_text = (
             "Data quality: " + (", ".join(f"{k}={v}" for k, v in quality_counts.items()) or "no issues")
             + f" | skipped rows: {self._quality.skipped_rows}"
         )
-        self._textbox(slide, 0.4, 1.9 + table_height + 0.15, usable_w, 0.5, quality_text,
-                      size=9, color=GREY)
+
+        for index, rows in enumerate(chunks):
+            slide = self._new_slide(prs)
+            self._add_title(
+                prs,
+                slide,
+                f"Team Executive Summary — {summary.sprint}" + (" (cont.)" if index else ""),
+            )
+            if index == 0:
+                kpis = (
+                    f"Tasks: {summary.total_tasks}    |    Completed: {summary.done_tasks} "
+                    f"({summary.completion_rate:.0%})    |    Blocked: {summary.blocked_tasks}\n"
+                    f"Logged: {summary.total_hours:.1f}h    |    Estimated: {summary.total_estimate_hours:.1f}h"
+                    f"    |    Remaining: {summary.total_remaining_hours:.1f}h"
+                    f"    |    Velocity: {summary.average_velocity:.2f} h/day"
+                )
+                self._textbox(slide, 0.4, 1.0, usable_w, 0.8, kpis, size=12, bold=True,
+                              color=self._accent)
+            table_height = min(3.4, max_table_h, max(1.2, 0.3 * (len(rows) + 1)))
+            self._add_table(slide, headers, rows, 0.4, 1.9, usable_w, table_height)
+            if index == len(chunks) - 1:
+                self._textbox(slide, 0.4, 1.9 + table_height + 0.15, usable_w, 0.5, quality_text,
+                              size=9, color=GREY)
 
     def _add_developer_slides(
         self,
@@ -489,16 +668,19 @@ class PPTService:
         tasks: list[Task],
         result: LLMResult | None,
     ) -> None:
-        sprint = tasks[0].sprint if tasks else "Unknown"
+        sprints = sorted({t.sprint for t in tasks})
+        sprint_label = ", ".join(sprints) if sprints else "Unknown"
         ordered = sorted(tasks, key=lambda t: (t.end_date or date.max, t.task))
         chunks = [ordered[i : i + MAX_ROWS_PER_SLIDE] for i in range(0, len(ordered), MAX_ROWS_PER_SLIDE)] or [[]]
         dev_issues = [i for i in self._quality.issues if i.developer == developer]
+        usable_w, _ = self._slide_size(prs)
+        footer_top = prs.slide_height / 914400 - 0.45
+        max_table_h = max(1.0, footer_top - 0.1 - 1.0 - 0.2 - 1.0)
 
         for index, chunk in enumerate(chunks):
             slide = self._new_slide(prs)
-            title = f"{developer} — {sprint} Report" + (" (cont.)" if index else "")
+            title = f"{developer} — {sprint_label} Report" + (" (cont.)" if index else "")
             self._add_title(prs, slide, title)
-            usable_w, usable_h = self._slide_size(prs)
             last = index == len(chunks) - 1
 
             headers = ["Task", "Status", "Hours", "Est.", "Points", "Start", "End"]
@@ -516,7 +698,7 @@ class PPTService:
             ] or [["(no tasks)", "—", "0", "—", "—", "—", "—"]]
             colors = [STATUS_COLORS.get(task.status) for task in chunk] or [None]
             font_size = 10 if len(rows) <= 8 else 8
-            table_height = min(3.4, max(1.0, 0.32 * (len(rows) + 1)))
+            table_height = min(3.4, max_table_h, max(1.0, 0.32 * (len(rows) + 1)))
             self._add_table(
                 slide, headers, rows, 0.4, 1.0, usable_w, table_height,
                 row_colors=colors, font_size=font_size,
@@ -538,7 +720,7 @@ class PPTService:
                     + note
                 )
                 box_top = 1.0 + table_height + 0.2
-                box_height = max(1.0, usable_h - (box_top - 0.4))
+                box_height = max(0.5, footer_top - 0.1 - box_top)
                 self._textbox(slide, 0.4, box_top, usable_w, box_height, text, size=10, color=self._primary)
 
     def _add_footers(self, prs: Presentation, run_id: str) -> None:

@@ -6,19 +6,38 @@ import {
 } from 'react-bootstrap'
 
 const INITIAL_FORM = {
-  sprint: '', startDate: '', endDate: '', asOf: '', llmEnabled: true, ignoreGate: false,
+  sprint: '', startDate: '', endDate: '', asOf: '', llmEnabled: true,
+  dayFirst: true, ignoreGate: false,
 }
 const FIELDS = {
   sprint: 'sprint', startDate: 'start_date', endDate: 'end_date',
-  asOf: 'as_of', llmEnabled: 'llm_enabled',
+  asOf: 'as_of', llmEnabled: 'llm_enabled', dayFirst: 'day_first',
 }
 const asNumber = (value, digits = 1) => Number(value || 0).toFixed(digits)
 const asPercent = (value) => `${Math.round((value || 0) * 100)}%`
 
+function errorText(value) {
+  if (typeof value === 'string') return value
+  if (value == null) return 'Request failed.'
+  if (Array.isArray(value)) {
+    return value.map(errorText).filter(Boolean).join('; ') || 'Request failed.'
+  }
+  if (typeof value === 'object') {
+    if (typeof value.msg === 'string') {
+      const loc = Array.isArray(value.loc)
+        ? value.loc.filter((part) => part !== 'body').join('.') : ''
+      return loc ? `${loc}: ${value.msg}` : value.msg
+    }
+    if (typeof value.message === 'string') return value.message
+    return Object.entries(value).map(([key, item]) => `${key}: ${errorText(item)}`).join('; ') || 'Request failed.'
+  }
+  return String(value)
+}
+
 function LoadingOverlay({ state }) {
   if (!state) return null
   return (
-    <div className="loading-overlay">
+    <div className="loading-overlay" role="status" aria-live="polite">
       <Card className="app-card loading-card">
         <Card.Body>
           <div className="d-flex align-items-center gap-3 mb-3">
@@ -116,25 +135,77 @@ function DeveloperTable({ developers }) {
   )
 }
 
-function TaskDetailTable({ tasks }) {
+const TASK_COLUMNS = [
+  { key: 'developer', label: 'Developer', get: (task) => task.developer },
+  { key: 'task', label: 'Task', get: (task) => task.task },
+  { key: 'sprint', label: 'Sprint', get: (task) => task.sprint },
+  { key: 'status', label: 'Status', get: (task) => task.status },
+  { key: 'start_date', label: 'Start', get: (task) => task.start_date },
+  { key: 'end_date', label: 'End', get: (task) => task.end_date },
+  { key: 'hours', label: 'Hours', get: (task) => task.hours },
+  { key: 'estimate_hours', label: 'Est.', get: (task) => task.estimate_hours },
+  { key: 'remaining_hours', label: 'Remaining', get: (task) => task.remaining_hours },
+]
+
+function compareValues(a, b) {
+  if (a == null || a === '') return b == null || b === '' ? 0 : 1
+  if (b == null || b === '') return -1
+  if (typeof a === 'number' && typeof b === 'number') return a - b
+  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' })
+}
+
+const TASK_PAGE_SIZE = 50
+
+function TaskDetailTable({ tasks, reportId }) {
   const [developer, setDeveloper] = useState('')
+  const [sprint, setSprint] = useState('')
   const [status, setStatus] = useState('')
+  const [sort, setSort] = useState({ key: null, dir: 'asc' })
+  const [page, setPage] = useState(0)
   const rows = tasks || []
   const developers = [...new Set(rows.map((task) => task.developer))].sort()
+  const sprints = [...new Set(rows.map((task) => task.sprint).filter(Boolean))].sort()
   const visible = rows.filter((task) =>
-    (!developer || task.developer === developer) && (!status || task.status === status))
+    (!developer || task.developer === developer) &&
+    (!sprint || task.sprint === sprint) &&
+    (!status || task.status === status))
+  const sorted = sort.key
+    ? [...visible].sort((a, b) => {
+      const column = TASK_COLUMNS.find((col) => col.key === sort.key)
+      const result = compareValues(column.get(a), column.get(b))
+      return sort.dir === 'asc' ? result : -result
+    })
+    : visible
+  const toggleSort = (key) => {
+    setSort((prev) =>
+      prev.key === key ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'asc' })
+    setPage(0)
+  }
+  const changeFilter = (setter) => (event) => { setter(event.target.value); setPage(0) }
+  const pageCount = Math.max(1, Math.ceil(sorted.length / TASK_PAGE_SIZE))
+  const current = Math.min(page, pageCount - 1)
+  const paged = sorted.slice(current * TASK_PAGE_SIZE, (current + 1) * TASK_PAGE_SIZE)
   const tone = (value) => value === 'Done' ? 'success'
     : value === 'Blocked' ? 'danger' : value === 'In-progress' ? 'primary' : 'secondary'
   return (
     <div className="mt-4">
       <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
-        <strong>Task details</strong>
-        <div className="d-flex gap-2">
-          <Form.Select size="sm" value={developer} onChange={(e) => setDeveloper(e.target.value)}>
+        <strong>Task details <span className="text-muted small">({sorted.length})</span></strong>
+        <div className="d-flex gap-2 flex-wrap">
+          {reportId && (
+            <Button size="sm" variant="outline-secondary" href={`/api/reports/${reportId}/tasks.csv`}>
+              <i className="bi bi-download me-1" />CSV
+            </Button>
+          )}
+          <Form.Select size="sm" value={developer} onChange={changeFilter(setDeveloper)}>
             <option value="">All developers</option>
             {developers.map((name) => <option key={name} value={name}>{name}</option>)}
           </Form.Select>
-          <Form.Select size="sm" value={status} onChange={(e) => setStatus(e.target.value)}>
+          <Form.Select size="sm" value={sprint} onChange={changeFilter(setSprint)}>
+            <option value="">All sprints</option>
+            {sprints.map((name) => <option key={name} value={name}>{name}</option>)}
+          </Form.Select>
+          <Form.Select size="sm" value={status} onChange={changeFilter(setStatus)}>
             <option value="">All statuses</option>
             {['To Do', 'In-progress', 'Done', 'Blocked'].map((value) =>
               <option key={value} value={value}>{value}</option>)}
@@ -143,12 +214,24 @@ function TaskDetailTable({ tasks }) {
       </div>
       <Table responsive hover size="sm" className="align-middle">
         <thead><tr>
-          <th>Developer</th><th>Task</th><th>Sprint</th><th>Status</th>
-          <th>Start</th><th>End</th><th>Hours</th><th>Est.</th><th>Remaining</th>
+          {TASK_COLUMNS.map((col) => (
+            <th key={col.key}>
+              <button type="button"
+                className="btn btn-link btn-sm p-0 text-reset text-decoration-none fw-semibold"
+                onClick={() => toggleSort(col.key)}
+                aria-label={`Sort by ${col.label}`}>
+                {col.label}{' '}
+                <i className={`bi ${
+                  sort.key !== col.key ? 'bi-arrow-down-up opacity-50'
+                    : sort.dir === 'asc' ? 'bi-arrow-up' : 'bi-arrow-down'
+                }`} />
+              </button>
+            </th>
+          ))}
         </tr></thead>
         <tbody>
-          {visible.map((task, index) => (
-            <tr key={`${task.developer}-${task.task}-${index}`}>
+          {paged.map((task, index) => (
+            <tr key={`${task.developer}-${task.task}-${current * TASK_PAGE_SIZE + index}`}>
               <td>{task.developer}</td><td className="fw-semibold">{task.task}</td>
               <td>{task.sprint || '—'}</td>
               <td><Badge bg={tone(task.status)}>{task.status}</Badge></td>
@@ -158,9 +241,18 @@ function TaskDetailTable({ tasks }) {
               <td>{task.remaining_hours == null ? '—' : asNumber(task.remaining_hours)}</td>
             </tr>
           ))}
-          {visible.length === 0 && <tr><td colSpan={9} className="text-muted">No matching tasks</td></tr>}
+          {sorted.length === 0 && <tr><td colSpan={9} className="text-muted">No matching tasks</td></tr>}
         </tbody>
       </Table>
+      {pageCount > 1 && (
+        <div className="d-flex align-items-center justify-content-end gap-2 small text-muted">
+          <span>Page {current + 1} of {pageCount}</span>
+          <Button size="sm" variant="outline-secondary" disabled={current === 0}
+            onClick={() => setPage((p) => Math.max(0, p - 1))}>Previous</Button>
+          <Button size="sm" variant="outline-secondary" disabled={current >= pageCount - 1}
+            onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}>Next</Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -182,12 +274,12 @@ function SummaryPanel({ summaries, onSummarize, busy, selected, onToggle, develo
         </Button>
       </div>
       <div className="mb-3">
-        {(developers || []).map((dev) => (
+        {(developers || []).map((dev, index) => (
           <Form.Check
             inline
             type="checkbox"
             key={dev.developer}
-            id={`dev-${dev.developer}`}
+            id={`dev-${index}`}
             label={dev.developer}
             checked={selected.includes(dev.developer)}
             onChange={() => onToggle(dev.developer)}
@@ -238,7 +330,7 @@ function SettingsDialog({ show, onHide, settings, onSaved }) {
       const response = await axios.post('/api/settings/test', payload)
       setConnection(response.data)
     } catch (err) {
-      setError(err.response?.data?.detail || err.message)
+      setError(errorText(err.response?.data?.detail || err.message))
     } finally { setBusy(false) }
   }
   const save = async () => {
@@ -249,7 +341,7 @@ function SettingsDialog({ show, onHide, settings, onSaved }) {
       await axios.put('/api/settings', payload)
       onSaved(); onHide()
     } catch (err) {
-      setError(err.response?.data?.detail || err.message)
+      setError(errorText(err.response?.data?.detail || err.message))
     } finally { setBusy(false) }
   }
   const detect = async () => {
@@ -260,7 +352,16 @@ function SettingsDialog({ show, onHide, settings, onSaved }) {
       const response = await axios.post('/api/settings/models', payload)
       setModels(response.data.models)
     } catch (err) {
-      setError(err.response?.data?.detail || err.message)
+      setError(errorText(err.response?.data?.detail || err.message))
+    } finally { setBusy(false) }
+  }
+  const clearKey = async () => {
+    setBusy(true); setError(null)
+    try {
+      await axios.put('/api/settings', { ...form, apiKey: '__CLEAR__' })
+      onSaved()
+    } catch (err) {
+      setError(errorText(err.response?.data?.detail || err.message))
     } finally { setBusy(false) }
   }
 
@@ -326,6 +427,9 @@ function SettingsDialog({ show, onHide, settings, onSaved }) {
           <Button variant="outline-success" size="sm" disabled={busy} onClick={test}>
             <i className="bi bi-plug me-1" />Test connection
           </Button>
+          <Button variant="outline-danger" size="sm" disabled={busy} onClick={clearKey}>
+            <i className="bi bi-key me-1" />Clear key
+          </Button>
           {connection && (
             <Badge bg={connection.ok ? 'success' : 'danger'}>{connection.message}</Badge>
           )}
@@ -358,6 +462,15 @@ function ResultView({ result, summaries, onReset, onSummarize, summarizeBusy, se
             <div className="small text-muted">
               {result.sprint} · run {result.run_id} · generated {result.generated_at}
             </div>
+            {Array.isArray(result.sprints) && result.sprints.length > 0 && (
+              <div className="mt-2">
+                {result.sprints.map((name) => (
+                  <Badge bg="light" text="dark" className="me-1 mb-1 border" key={name}>
+                    {name}
+                  </Badge>
+                ))}
+              </div>
+            )}
           </div>
           <div className="result-actions">
             {result.download_url && (
@@ -389,7 +502,7 @@ function ResultView({ result, summaries, onReset, onSummarize, summarizeBusy, se
           <Tabs defaultActiveKey="tasks" className="mt-3">
             <Tab eventKey="tasks" title={<span><i className="bi bi-list-task me-1" />Tasks</span>}>
               <DeveloperTable developers={result.developers} />
-              <TaskDetailTable tasks={result.tasks} />
+              <TaskDetailTable tasks={result.tasks} reportId={result.report_id} />
             </Tab>
             <Tab eventKey="summary" title={<span><i className="bi bi-stars me-1" />Summary</span>}>
               <SummaryPanel
@@ -430,6 +543,7 @@ export default function App() {
   const [progress, setProgress] = useState(null)
   const [refresh, setRefresh] = useState(0)
   const progressTimer = useRef(null)
+  const llmTouched = useRef(false)
   useEffect(() => () => clearTimeout(progressTimer.current), [])
 
   const loadMeta = useCallback(() => {
@@ -439,13 +553,21 @@ export default function App() {
     ]).then(([h, r, s, m]) => {
       if (h.status === 'fulfilled') setHealth(h.value.data)
       if (r.status === 'fulfilled') setReports(r.value.data)
-      if (s.status === 'fulfilled') setSettings(s.value.data)
+      if (s.status === 'fulfilled') {
+        setSettings(s.value.data)
+        if (!llmTouched.current) {
+          setForm((prev) => ({ ...prev, llmEnabled: s.value.data.llmEnabled ?? true }))
+        }
+      }
       if (m.status === 'fulfilled') setMetricsData(m.value.data)
     })
   }, [])
   useEffect(() => { loadMeta() }, [loadMeta, refresh])
 
-  const update = (key, value) => setForm((prev) => ({ ...prev, [key]: value }))
+  const update = (key, value) => {
+    if (key === 'llmEnabled') llmTouched.current = true
+    setForm((prev) => ({ ...prev, [key]: value }))
+  }
   const toggleDeveloper = (name) => setSelected((prev) => (
     prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
   ))
@@ -502,8 +624,7 @@ export default function App() {
       setProgress({ pct: 100, message: 'Done' })
     } catch (err) {
       const data = err.response?.data
-      const detail = data?.detail || data?.message || err.message
-      setError(typeof detail === 'string' ? detail : JSON.stringify(detail))
+      setError(errorText(data?.detail || data?.message || err.message))
       if (data?.data_quality) setResult(data)
       setProgress(null)
     } finally {
@@ -527,7 +648,7 @@ export default function App() {
       })
       setSummaries(response.data)
     } catch (err) {
-      setError(err.response?.data?.detail || err.message)
+      setError(errorText(err.response?.data?.detail || err.message))
     } finally { setSummarizeBusy(false) }
   }
 
@@ -535,14 +656,16 @@ export default function App() {
     setError(null); setBusy('view')
     try {
       const response = await axios.get(`/api/reports/${reportId}`)
-      setResult(response.data); setSummaries(null); setSelected([])
+      setResult(response.data); setSummaries(null); setSelected([]); setFile(null)
     } catch (err) {
-      setError(err.response?.data?.detail || err.message)
+      setError(errorText(err.response?.data?.detail || err.message))
     } finally { setBusy(null) }
   }
 
   const reset = () => {
-    setResult(null); setError(null); setFile(null); setForm(INITIAL_FORM)
+    llmTouched.current = false
+    setResult(null); setError(null); setFile(null)
+    setForm({ ...INITIAL_FORM, llmEnabled: settings?.llmEnabled ?? true })
     setSummaries(null); setSelected([])
   }
 
@@ -619,6 +742,9 @@ export default function App() {
               <div className="d-flex flex-wrap gap-4 mt-3">
                 <Form.Check type="switch" id="llm-switch" label="Use LLM insights"
                   checked={form.llmEnabled} onChange={(e) => update('llmEnabled', e.target.checked)} />
+                <Form.Check type="switch" id="day-first-switch"
+                  label="Ambiguous dates: day-first (dd-mm-yyyy)"
+                  checked={form.dayFirst} onChange={(e) => update('dayFirst', e.target.checked)} />
                 <Form.Check type="switch" id="gate-switch" label="Ignore quality gate"
                   checked={form.ignoreGate} onChange={(e) => update('ignoreGate', e.target.checked)} />
               </div>
@@ -680,10 +806,12 @@ export default function App() {
           <p className="text-muted small mb-2">Python reimplementation of the TaskManager reporting application.</p>
           <p className="mb-2">Developer: <strong>Arpit Sengar</strong></p>
           <p className="small text-muted mb-0">
-            Uptime: {metricsData?.uptime_seconds ?? 0}s · Reports:{' '}
+            Uptime: {metricsData?.uptime_seconds ?? 0}s · API requests:{' '}
+            {metricsData?.counters?.api_requests ?? 0} · Reports:{' '}
             {metricsData?.counters?.reports_generated ?? 0} · LLM calls:{' '}
             {metricsData?.counters?.llm_requests ?? 0} · Cache hits:{' '}
-            {metricsData?.counters?.llm_cache_hits ?? 0}
+            {metricsData?.counters?.llm_cache_hits ?? 0} · Errors:{' '}
+            {metricsData?.counters?.api_errors ?? 0}
           </p>
         </Modal.Body>
         <Modal.Footer><Button onClick={() => setShowAbout(false)}>Close</Button></Modal.Footer>

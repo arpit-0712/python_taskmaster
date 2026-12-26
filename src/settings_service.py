@@ -87,9 +87,11 @@ class Settings(BaseModel):
         validation_alias=AliasChoices("apiVersion", "api_version"),
     )
     temperature: float = 0.3
-    max_tokens: int = Field(default=700, validation_alias=AliasChoices("maxTokens", "max_tokens"))
+    max_tokens: int = Field(
+        default=700, ge=1, le=16384, validation_alias=AliasChoices("maxTokens", "max_tokens")
+    )
     request_timeout_seconds: int = Field(
-        default=120,
+        default=120, ge=1, le=600,
         validation_alias=AliasChoices("requestTimeoutSeconds", "request_timeout_seconds"),
     )
     output_directory: str = Field(
@@ -265,7 +267,7 @@ class Settings(BaseModel):
             api_version=self.api_version if provider == "azure" else None,
             temperature=self.temperature,
             max_tokens=8,
-            timeout=self.request_timeout_seconds,
+            timeout=min(self.request_timeout_seconds, 15),
             retries=0,
             cache_enabled=False,
             response_format="none",
@@ -305,6 +307,8 @@ class Settings(BaseModel):
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise SettingsError(f"Model detection failed: {exc}") from exc
         items = payload.get(path[0], []) if isinstance(payload, dict) else []
+        if not isinstance(items, list):
+            items = []
         return sorted(
             {
                 str(item[path[1]])

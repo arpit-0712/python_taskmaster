@@ -51,7 +51,11 @@ quality:
 runtime:
   timezone: "UTC"          # timezone used for generated-at stamps
   as_of: null              # optional deterministic "as of" date (CLI override)
-  profile: null            # loads config.<profile>.yaml overlay
+  profile: null            # loads config.<profile>.yaml overlay (also SPRINT_RUNTIME__PROFILE)
+
+retention:
+  max_reports: 50          # newest web reports to keep before pruning
+  ttl_days: 7              # expiry for leftover uploaded workbooks
 
 logging:
   level: "INFO"            # DEBUG | INFO | WARNING | ERROR

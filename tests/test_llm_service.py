@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -37,6 +39,31 @@ def valid_response(name: str = "Ada") -> str:
         "highlights": ["Delivered T1"],
         "blockers_risks": [],
     })
+
+
+def fake_completion_response(content: str = "OK") -> Any:
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+    )
+
+
+def install_fake_litellm(
+    monkeypatch: pytest.MonkeyPatch, handler: Any
+) -> list[dict[str, Any]]:
+    """Stub the lazily imported litellm module and record completion kwargs."""
+    calls: list[dict[str, Any]] = []
+
+    def completion(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return handler(**kwargs)
+
+    fake_module = SimpleNamespace(
+        completion=completion,
+        completion_cost=lambda _response: 0.0,
+    )
+    monkeypatch.setitem(sys.modules, "litellm", fake_module)
+    return calls
 
 
 class TestRouting:
@@ -211,3 +238,156 @@ class TestGeneration:
         assert set(results) == {"Ada", "Grace"}
         assert "Ada" in results["Ada"].insights.executive_summary
         assert "Grace" in results["Grace"].insights.executive_summary
+
+
+class TestCacheKey:
+    def test_cache_key_distinguishes_provider_endpoint_and_version(self) -> None:
+        base = LLMConfig(
+            provider="openai",
+            model="openai/gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+            api_version="2024-01-01",
+            api_key_env="LLM_KEY_A",
+        )
+        service = LLMService(base)
+        key = service._cache_key("same prompt")
+        assert LLMService(base)._cache_key("same prompt") == key
+
+        # "custom" with a fully qualified model resolves to the same litellm_model,
+        # so a difference in key must come from provider itself.
+        assert service.litellm_model == LLMService(
+            base.model_copy(update={"provider": "custom"})
+        ).litellm_model
+        variants = [
+            base.model_copy(update={"provider": "custom"}),
+            base.model_copy(update={"base_url": "https://other.example.com/v1"}),
+            base.model_copy(update={"api_version": "2024-06-01"}),
+            base.model_copy(update={"api_key_env": "LLM_KEY_B"}),
+        ]
+        for config in variants:
+            assert LLMService(config)._cache_key("same prompt") != key
+
+    def test_disk_cache_not_shared_across_base_urls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LLM_KEY_A", "secret")
+        shared_dir = tmp_path / "cache"
+
+        def make_service(base_url: str, name: str) -> LLMService:
+            service = LLMService(
+                LLMConfig(
+                    enabled=True,
+                    provider="openai",
+                    base_url=base_url,
+                    api_key_env="LLM_KEY_A",
+                    rpm=600,
+                    cache_dir=shared_dir,
+                )
+            )
+            def complete(prompt: str) -> tuple[str, TokenUsage]:
+                payload = json.loads(valid_response(name))
+                payload["executive_summary"] = f"{name} used {base_url}. No blockers remain."
+                return json.dumps(payload), TokenUsage()
+
+            monkeypatch.setattr(service, "_complete", complete)
+            return service
+
+        first = make_service("https://api.example.com/v1", "Ada").generate(
+            "Ada", tasks(), rollup()
+        )
+        second = make_service("https://other.example.com/v1", "Ada").generate(
+            "Ada", tasks(), rollup()
+        )
+        assert not first.cached and not second.cached
+        assert "api.example.com" in first.insights.executive_summary
+        assert "other.example.com" in second.insights.executive_summary
+
+
+class TestComplete:
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RuntimeError("response_format is not supported by this model"),
+            ValueError("Unsupported parameter: json_schema"),
+            RuntimeError("invalid_request: structured outputs are not supported"),
+        ],
+    )
+    def test_structured_format_rejection_falls_back(
+        self, monkeypatch: pytest.MonkeyPatch, exc: Exception
+    ) -> None:
+        def handler(**kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                raise exc
+            return fake_completion_response(valid_response())
+
+        calls = install_fake_litellm(monkeypatch, handler)
+        service = LLMService(LLMConfig(enabled=True, retries=0, cache_enabled=False))
+        content, usage = service._complete("prompt")
+        assert "Ada" in content
+        assert usage.total_tokens == 5
+        assert len(calls) == 2
+        assert "response_format" in calls[0]
+        assert "response_format" not in calls[1]
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            PermissionError("AuthenticationError: Invalid API key"),
+            ConnectionError("network outage: unable to reach provider"),
+            TimeoutError("request timed out"),
+            RuntimeError("invalid_request: missing required field"),
+        ],
+    )
+    def test_non_format_error_does_not_retry_prompt_only(
+        self, monkeypatch: pytest.MonkeyPatch, exc: Exception
+    ) -> None:
+        def handler(**kwargs: Any) -> Any:
+            raise exc
+
+        calls = install_fake_litellm(monkeypatch, handler)
+        service = LLMService(LLMConfig(enabled=True, retries=0, cache_enabled=False))
+        with pytest.raises(type(exc)):
+            service._complete("prompt")
+        assert len(calls) == 1
+
+
+class TestPing:
+    @pytest.mark.parametrize(
+        ("configured_timeout", "expected_timeout"),
+        [(120, 15), (5, 5)],
+    )
+    def test_ping_caps_timeout_and_keeps_real_completion(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        configured_timeout: int,
+        expected_timeout: int,
+    ) -> None:
+        calls = install_fake_litellm(
+            monkeypatch,
+            lambda **kwargs: fake_completion_response("OK"),
+        )
+        service = LLMService(
+            LLMConfig(
+                enabled=True,
+                timeout=configured_timeout,
+                retries=0,
+                response_format="none",
+                cache_enabled=False,
+            )
+        )
+        assert service.ping() == "OK"
+        assert len(calls) == 1
+        assert calls[0]["timeout"] == expected_timeout
+
+    def test_complete_uses_configured_timeout_by_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = install_fake_litellm(
+            monkeypatch,
+            lambda **kwargs: fake_completion_response("OK"),
+        )
+        service = LLMService(
+            LLMConfig(enabled=True, timeout=120, retries=0, cache_enabled=False)
+        )
+        assert service._complete("prompt")[0] == "OK"
+        assert calls[0]["timeout"] == 120

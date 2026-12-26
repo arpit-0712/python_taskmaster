@@ -79,17 +79,22 @@ def setup_logging(cfg: LoggingConfig) -> logging.Logger:
     """Configure root logger with console (stderr) + optional rotating file."""
     root = logging.getLogger()
     root.setLevel(getattr(logging, cfg.level, logging.INFO))
+    # Only replace handlers installed by this app; never close foreign handlers
+    # (pytest caplog, notebook/embedding loggers). Root-level filter attaches
+    # run_id to every record regardless of handler origin.
     for handler in list(root.handlers):
-        root.removeHandler(handler)
-        handler.close()
+        if getattr(handler, "_sprint_managed", False):
+            root.removeHandler(handler)
+            handler.close()
+    if not any(isinstance(f, ContextFilter) for f in root.filters):
+        root.addFilter(ContextFilter())
 
     formatter = _build_formatter(cfg)
-    context_filter = ContextFilter()
 
     console = logging.StreamHandler(stream=sys.stderr)
+    console._sprint_managed = True  # type: ignore[attr-defined]
     console.setFormatter(formatter)
     console.setLevel(root.level)
-    console.addFilter(context_filter)
     root.addHandler(console)
 
     if cfg.file_path is not None:
@@ -101,9 +106,9 @@ def setup_logging(cfg: LoggingConfig) -> logging.Logger:
             backupCount=cfg.backup_count,
             encoding="utf-8",
         )
+        file_handler._sprint_managed = True  # type: ignore[attr-defined]
         file_handler.setFormatter(formatter)
         file_handler.setLevel(root.level)
-        file_handler.addFilter(context_filter)
         root.addHandler(file_handler)
 
     root.info("Logging initialized", extra={"level": cfg.level, "format": cfg.format})

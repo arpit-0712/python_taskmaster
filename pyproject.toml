@@ -38,6 +38,9 @@ dev = [
 sprint-report = "src.cli:main"
 sprint-report-ui = "run:main"
 
+[tool.setuptools]
+py-modules = ["run"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*", "tests*"]

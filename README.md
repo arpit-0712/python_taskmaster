@@ -86,8 +86,8 @@ is cloned per developer. A `{{chart}}` slide is discarded because charts are dis
 The SPA lives in `web/` and is backed by `src/api.py` (FastAPI). It supports workbook
 upload (`.xls`/`.xlsx`), sprint/date/as-of filters, an LLM toggle, validation,
 generation, real backend progress over SSE (percent + stage), KPI cards, tabbed Tasks
-/ developer rollup / Summary / Data-quality views, a sortable/filterable task-detail
-table, developer multi-select with "Summarize selected", report history, download, a
+/ developer rollup / Summary / Data-quality views, a filterable task-detail
+table (developer and status), developer multi-select with "Summarize selected", report history, download, a
 Settings dialog (model detection + "Test connection"), and an About dialog with live
 metrics. Export always includes every developer, matching the Java `MainView`.
 
@@ -282,6 +282,142 @@ date order, input existence, output writability, overwrite policy and timezone.
 * Settings are persisted atomically with owner-only permissions (`0600` on POSIX).
 * `--as-of` produces deterministic data selection and report timestamps.
 * Structured logs carry a `run_id` context variable, including into LLM worker threads.
+
+## Enhancement steps & updates
+
+The ten requested enhancements were implemented in sequence, sharing one pipeline
+(`src/report_service.py`) between the CLI and the web API.
+
+| # | Requirement | Steps taken | Key files / tests |
+|---|---|---|---|
+| 1 | Harden settings persistence | Write config via `tempfile` + `os.replace`; set POSIX `0600`; never log secrets | `src/settings_service.py`, `tests/test_settings_service.py` |
+| 2 | Legacy `.xls` support | Accept `.xls`/`.xlsx` in API/UI; add `xlrd` BIFF read path; add `xlwt` for fixtures | `src/excel_repository.py`, `src/api.py`, `web/src/App.jsx`, `requirements.txt` |
+| 3 | Real backend progress | Add `ProgressListener`/`ProgressHub`; emit from ingestion and report stages; stream via SSE; listen with `EventSource` in UI | `src/progress.py`, `src/report_service.py`, `src/api.py`, `web/src/App.jsx`, `tests/test_progress.py` |
+| 4 | Task-detail table in UI | Include task rows in validation/generation payload and manifest; add `/api/reports/{id}/tasks`; render filterable task table in the Tasks tab | `src/report_service.py`, `src/api.py`, `web/src/App.jsx`, `tests/test_api.py` |
+| 5 | "Test connection" in Settings | Add `Settings.test_connection()` + `LLMService.ping()`, `POST /api/settings/test`, Settings dialog button and status badge | `src/settings_service.py`, `src/llm_service.py`, `src/api.py`, `web/src/App.jsx` |
+| 6 | Per-sprint sections | Group tasks into one `ExecutiveSummary` per sprint; pass `sprint_summaries` to the deck builder from CLI, headless export and web pipeline; expose `sprints` in the manifest | `src/models.py`, `src/ppt_service.py`, `src/report_service.py`, `src/cli.py`, `tests/test_ppt_service.py` |
+| 7 | Ambiguous dates | Add `input.day_first` (default day-first); propagate through date and time-spent parsing; guard ISO year-first strings; emit `AMBIGUOUS_DATE` warnings | `config.yaml`, `src/models.py`, `src/excel_repository.py`, `tests/test_excel_repository.py` |
+| 8 | Retention cleanup | Prune reports beyond the newest 50 and uploads older than 7 days on report listing/generation; delete source uploads after successful generation | `src/api.py`, `tests/test_api.py` |
+| 9 | Parallel jobs | Replace the global generation lock with per-output `asyncio.Lock`; track queued/running/complete/failed status; expose `GET /api/jobs/{run_id}`; bound job/lock bookkeeping | `src/api.py`, `tests/test_api.py` |
+| 10 | Metrics/telemetry | Add in-process counters for API, ingestion, quality, LLM/cache and report activity; expose `GET /api/metrics`; show summary in the About dialog | `src/metrics.py`, `src/api.py`, `web/src/App.jsx`, `tests/test_api.py` |
+
+### Follow-up fixes from the full-code scan
+
+* Web validation/generation now applies `~/.taskmanager/config.json` (same settings as
+  the CLI); "Test connection" and "Detect models" preserve a masked/stored API key,
+  and `api_version` is sent only to Azure.
+* Custom / OpenAI-compatible providers explicitly prefix `openai/` for litellm.
+* Client `run_id` values are validated before being used in filesystem paths.
+* Progress hub supports multiple subscribers, lazy subscribe, FIFO refresh of cached
+  events and a 300 s idle timeout; SSE streams cannot be orphaned.
+* Generated job status is set only after the manifest is written; unexpected failures
+  mark the job `failed`; `_jobs`/`_job_locks` are bounded.
+* The normal CLI path passes `sprint_summaries`, and "Summarize selected" no longer
+  parses the workbook twice.
+* `run.py` rebuilds the SPA whenever sources under `web/src` are newer than
+  `web/dist`; `VITE_API_TARGET` selects a non-default backend port for Vite.
+* `run.bat` uses delayed expansion so the `py` fallback works on Windows; CI lints
+  and type-checks `run.py` too; `httpx`, `ruff` and `mypy` are declared dev tooling.
+* UI: "Summarize selected" is disabled when no workbook is uploaded, and a ref-backed
+  timer prevents a stale progress-overlay clear on rapid successive submits.
+
+### Known gaps (requirements vs implementation)
+
+**Requirement-side ambiguities** (no acceptance criteria were specified for these):
+
+* "Harden settings": atomic write + owner-only permissions were chosen; no keyring
+  or encryption-at-rest, and no cross-process write lock.
+* "Per-sprint sections": implemented as one executive slide per sprint in standard
+  decks; developer slides stay global, and `{{token}}` marker templates are unchanged.
+* "Ambiguous dates": day-first is the default, reported as a warning (not an error);
+  scope is the three date columns, not arbitrary date strings in hour logs.
+* "Retention cleanup": limits (50 reports / 7 days) are hardcoded in `api.py`.
+* "Parallel jobs": no concurrency ceiling, queue, cancellation or multi-worker broker.
+* "Metrics/telemetry": in-process counters only, with no export or persistence.
+
+**Implementation-side gaps** (candidates for follow-up work):
+
+**Security / API surface:**
+
+* CORS allows `*` with no authentication; combined with `--host 0.0.0.0`, any page on
+  the network can change `baseUrl` in Settings and cause a stored API key to be sent
+  to an attacker host via "Test connection"/"Detect models". Bind to loopback unless
+  the API is placed behind an authenticated reverse proxy.
+* Upload reads (`await file.read()`) have no size cap and run on the event loop;
+  malformed `.xls`/`.xlsx` bytes raise `XLRDError`/`InvalidFileException` and return
+  `500` instead of `400`. Failed validate/summarize/generate paths leave uploads until
+  the retention TTL.
+* Manifest writing happens after the job lock and outside `try/except`, so a write
+  failure returns `500` and leaves job status at `running`; `cleanup_workspace()` has
+  no active-job guard and could remove an in-flight report directory.
+* Lock pruning checks only `not lock.locked()`, which can miss pending waiters;
+  `Settings` does not bound `max_tokens`/`request_timeout_seconds`, so UI `0` values
+  bypass `LLMConfig` validation.
+* SSE streams emit no terminal event for failed runs (clients reconnect and replay the
+  last event); `detect_models` does not guard non-list provider responses.
+
+**Scaling / operations:**
+
+* Retention runs only on report listing/generation; failed validation/summarization
+  uploads are removed only by the TTL.
+* SSE progress, job status and metrics are in-process: `uvicorn --workers > 1` needs
+  a shared store. Progress is stage-based (no per-developer/deck-slide granularity);
+  `/api/summarize` does not stream progress to the UI.
+
+**LLM / caching:**
+
+* The LLM cache key omits provider, `base_url` and `api_version`, so different
+  endpoints can share cached insights; the structured-format fallback retries every
+  exception, doubling calls (and backoff) during auth/outage failures.
+* "Test connection" performs a real completion (token cost, up to the configured
+  timeout) with no cancel action and surfaces raw provider errors.
+
+**Data ingestion, deck & CLI:**
+
+* `src/ppt_service.py:_fill_template_table` calls `Table.add_row()`, which does not
+  exist in `python-pptx < 1.0`; marker-template exports therefore never write task
+  rows (the exception is caught per developer). `_clone_slide` also drops slide
+  relationships (images/hyperlinks), and the marker path skips footers and
+  `sprint_summaries`.
+* `coerce_date` uses `dateutil(fuzzy=True)` on arbitrary strings, so values like
+  `"2026"`, `"Task 42"` or `"3.5"` fabricate dates from today's month/day; numeric
+  serials stored as text parse as `None`.
+* `--export` validates the default `config.yaml` before applying user overrides
+  (fails if the default input is absent or output exists with `overwrite: false`),
+  and ignores `--as-of`, `--json`, `--profile` and the date/sprint flags.
+* `runtime.profile` set in YAML or `SPRINT_RUNTIME__PROFILE` does not load
+  `config.<profile>.yaml` (only the `from_yaml(profile=...)` argument does).
+* `as_of` trimming runs after quality auditing, so `MISSING_LOG_DAYS` /
+  `HOURS_OUTSIDE_WINDOW` can fail the gate on days already trimmed; `as_of` also
+  replaces a configured `filters.end_date`.
+* `AMBIGUOUS_DATE` issues have no developer/task attribution and are not emitted for
+  dates inside `Time Spent`; blank `Status` cells trigger `UNKNOWN_STATUS`;
+  duplicate detection is case/whitespace-sensitive; comma decimals, single-key JSON
+  `Time Spent` objects and daily-column hour anomalies are handled inconsistently.
+* CLI output locking has a stale-PID TOCTOU race; normal `run()` ingests and calls
+  the LLM before acquiring the lock, and `--export` does not lock at all. `setup_logging`
+  runs after config loading, `run_export` uses a second run ID for the deck, and the
+  web API does not set `run_id` in the logging context.
+
+**UI / packaging:**
+
+* The task-detail table filters by developer/status but has no column sorting,
+  pagination or CSV export; `/api/reports/{id}/tasks` is not consumed by the UI.
+* `INITIAL_FORM.llmEnabled = true` overrides a saved `llmEnabled: false` on every
+  request; non-string FastAPI 422 `detail` arrays are not stringified outside
+  `submit()` and can crash rendering; the saved API key cannot be cleared from the UI.
+* Viewing a historical report does not clear `file`, so "Summarize selected" can run
+  against a different workbook than the report being viewed.
+* `input.day_first` is configurable only via `config.yaml`/env, not the UI; ambiguous
+  dates inside `Time Spent` or daily-column headers are not flagged.
+* Marker-template PPTX export ignores `sprint_summaries`; per-sprint executive slides
+  display global data-quality counts.
+* Metrics are counters only (no latency/error histograms or Prometheus/OTel export)
+  and the About dialog refreshes them only on mount or after a submit.
+* `/api/jobs/{run_id}` is not polled by the UI; job status is lost on restart and no
+  global semaphore limits concurrent jobs.
+* `sprint-report-ui = "run:main"` in `pyproject.toml` is not packaged (`run.py` is a
+  top-level module, not listed in `[tool.setuptools]`); use `python run.py` instead.
 
 ## Quality checks
 
